@@ -28,6 +28,19 @@ const pendingOAuthStates = new Map();
 // Optional dependency injection factories for isolated automated testing
 let customOAuth2ClientFactory = null;
 let customDriveAboutFactory = null;
+let refreshInFlightPromise = null;
+let refreshRetryBaseDelayMs = 250;
+
+const TRANSIENT_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
 
 class DriveOAuthError extends Error {
   constructor(code, message, statusCode = 500) {
@@ -49,6 +62,12 @@ function setDriveAboutFactory(factoryFn) {
 function resetOAuthFactories() {
   customOAuth2ClientFactory = null;
   customDriveAboutFactory = null;
+  refreshInFlightPromise = null;
+  refreshRetryBaseDelayMs = 250;
+}
+
+function setRefreshRetryDelayMs(ms) {
+  refreshRetryBaseDelayMs = typeof ms === 'number' && ms >= 0 ? ms : 250;
 }
 
 function clearPendingOAuthStates() {
@@ -372,6 +391,41 @@ function isRevokedOrInvalidGrantError(err) {
 }
 
 /**
+ * Detects temporary Google OAuth / network errors safe to retry with backoff.
+ */
+function isTransientOAuthError(err) {
+  if (!err || isRevokedOrInvalidGrantError(err)) return false;
+  const status = Number(err?.response?.status || err?.status || err?.code || 0);
+  if (status === 429 || (status >= 500 && status <= 599)) return true;
+  const errCode = String(err?.code || err?.cause?.code || '').toUpperCase();
+  return TRANSIENT_ERROR_CODES.has(errCode);
+}
+
+async function sleepMs(ms) {
+  if (!ms || ms <= 0) return;
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Persists refreshed access tokens and rotated refresh tokens safely without
+ * overwriting an unchanged refresh token ciphertext unnecessarily.
+ */
+async function persistRefreshedTokens({ accessToken, expiryDate, refreshToken, previousRefreshToken }) {
+  if (!accessToken && !refreshToken) return;
+  const updates = { lastVerifiedAt: new Date() };
+  if (accessToken) {
+    updates.encryptedAccessToken = encryptOAuthToken(accessToken);
+    if (expiryDate) {
+      updates.accessTokenExpiresAt = new Date(expiryDate);
+    }
+  }
+  if (refreshToken && refreshToken !== previousRefreshToken) {
+    updates.encryptedRefreshToken = encryptOAuthToken(refreshToken);
+  }
+  await saveStoredCredential(updates).catch(() => null);
+}
+
+/**
  * Handles the backend-only Google OAuth 2.0 callback.
  * Validates CSRF state, exchanges authorization code server-side,
  * encrypts refresh token at rest, and persists connection metadata.
@@ -580,28 +634,55 @@ async function getAuthorizedOAuthClient() {
     ...(expiryMs ? { expiry_date: expiryMs } : {}),
   });
 
-  // Verify/refresh access token if missing or near expiry (within 60s)
+  // Verify/refresh access token if missing or near expiry (within 60s),
+  // deduplicated across concurrent callers and retrying transient failures.
   const needsRefresh = !accessToken || !expiryMs || expiryMs <= Date.now() + 60 * 1000;
   if (needsRefresh && typeof oauth2Client.getAccessToken === 'function') {
-    try {
-      const tokenRes = await oauth2Client.getAccessToken();
-      const updatedCreds = oauth2Client.credentials || {};
-      const freshAccessToken = updatedCreds.access_token || tokenRes?.token || null;
-      const freshRefreshToken = updatedCreds.refresh_token || null;
+    if (!refreshInFlightPromise) {
+      refreshInFlightPromise = (async () => {
+        const maxRetries = 2;
+        let lastErr = null;
+        for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+          try {
+            const tokenRes = await oauth2Client.getAccessToken();
+            const updatedCreds = oauth2Client.credentials || {};
+            const freshAccessToken = updatedCreds.access_token || tokenRes?.token || null;
+            const freshRefreshToken = updatedCreds.refresh_token || null;
+            const freshExpiryDate = updatedCreds.expiry_date || null;
 
-      if (freshAccessToken || freshRefreshToken) {
-        const updates = { lastVerifiedAt: new Date() };
-        if (freshAccessToken) {
-          updates.encryptedAccessToken = encryptOAuthToken(freshAccessToken);
-          if (updatedCreds.expiry_date) {
-            updates.accessTokenExpiresAt = new Date(updatedCreds.expiry_date);
+            await persistRefreshedTokens({
+              accessToken: freshAccessToken,
+              expiryDate: freshExpiryDate,
+              refreshToken: freshRefreshToken,
+              previousRefreshToken: refreshToken,
+            });
+
+            return {
+              accessToken: freshAccessToken,
+              refreshToken: freshRefreshToken || refreshToken,
+              expiryDate: freshExpiryDate,
+            };
+          } catch (err) {
+            lastErr = err;
+            if (isRevokedOrInvalidGrantError(err) || attempt >= maxRetries || !isTransientOAuthError(err)) {
+              break;
+            }
+            await sleepMs(refreshRetryBaseDelayMs * 2 ** attempt);
           }
         }
-        if (freshRefreshToken) {
-          updates.encryptedRefreshToken = encryptOAuthToken(freshRefreshToken);
-        }
-        await saveStoredCredential(updates).catch(() => null);
-      }
+        throw lastErr;
+      })().finally(() => {
+        refreshInFlightPromise = null;
+      });
+    }
+
+    try {
+      const refreshed = await refreshInFlightPromise;
+      oauth2Client.setCredentials({
+        refresh_token: refreshed.refreshToken || refreshToken,
+        ...(refreshed.accessToken ? { access_token: refreshed.accessToken } : {}),
+        ...(refreshed.expiryDate ? { expiry_date: refreshed.expiryDate } : {}),
+      });
     } catch (err) {
       if (isRevokedOrInvalidGrantError(err)) {
         await markCredentialRevoked({
@@ -620,6 +701,19 @@ async function getAuthorizedOAuthClient() {
         503
       );
     }
+  }
+
+  // Persist rotated tokens if googleapis SDK performs an in-flight background refresh
+  if (typeof oauth2Client.on === 'function') {
+    oauth2Client.on('tokens', (tokens) => {
+      if (!tokens) return;
+      persistRefreshedTokens({
+        accessToken: tokens.access_token || null,
+        expiryDate: tokens.expiry_date || null,
+        refreshToken: tokens.refresh_token || null,
+        previousRefreshToken: refreshToken,
+      });
+    });
   }
 
   return oauth2Client;
@@ -752,8 +846,10 @@ module.exports = {
   disconnectOAuth,
   getOAuthStatus,
   isRevokedOrInvalidGrantError,
+  isTransientOAuthError,
   setOAuth2ClientFactory,
   setDriveAboutFactory,
+  setRefreshRetryDelayMs,
   resetOAuthFactories,
   clearPendingOAuthStates,
   loadStoredCredential,

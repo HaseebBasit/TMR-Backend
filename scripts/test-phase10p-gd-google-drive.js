@@ -92,9 +92,11 @@ const mockDriveStore = {
 };
 
 const mockOAuthBehavior = {
-  mode: 'valid', // 'valid' | 'invalid_grant_code' | 'wrong_scope' | 'no_refresh_token' | 'revoked_refresh'
+  mode: 'valid', // 'valid' | 'invalid_grant_code' | 'wrong_scope' | 'no_refresh_token' | 'revoked_refresh' | 'transient_once' | 'delayed_refresh'
   rotatedRefreshToken: null,
   revokedTokens: [],
+  refreshCalls: 0,
+  transientFailuresLeft: 0,
   profileEmail: 'owner.media@gmail.com',
   profileName: 'Ta\'meer Owner',
 };
@@ -159,10 +161,20 @@ function installGoogleMocks() {
         };
       },
       async getAccessToken() {
+        mockOAuthBehavior.refreshCalls += 1;
         if (mockOAuthBehavior.mode === 'revoked_refresh') {
           const err = new Error('Token has been expired or revoked.');
           err.response = { data: { error: 'invalid_grant', error_description: 'Token has been expired or revoked.' } };
           throw err;
+        }
+        if (mockOAuthBehavior.mode === 'transient_once' && mockOAuthBehavior.transientFailuresLeft > 0) {
+          mockOAuthBehavior.transientFailuresLeft -= 1;
+          const err = new Error('Temporary Google OAuth outage');
+          err.response = { status: 503, data: { error: 'temporarily_unavailable' } };
+          throw err;
+        }
+        if (mockOAuthBehavior.mode === 'delayed_refresh') {
+          await new Promise((resolve) => setTimeout(resolve, 25));
         }
         const refreshedAccess = 'mock-refreshed-access-token';
         this.credentials = {
@@ -706,6 +718,60 @@ async function runTests() {
         { headers: { Accept: 'application/json' } }
       );
       assert.strictEqual(cbRes2.status, 200);
+    });
+
+    await test('4.3 Concurrent near-expiry requests deduplicate Google OAuth token refresh (single-flight)', async () => {
+      const stored = GoogleDriveCredential.getMemoryDriveCredential();
+      GoogleDriveCredential.setMemoryDriveCredential({
+        ...stored,
+        encryptedAccessToken: null,
+        accessTokenExpiresAt: new Date(Date.now() - 5000),
+      });
+
+      mockOAuthBehavior.refreshCalls = 0;
+      mockOAuthBehavior.mode = 'delayed_refresh';
+      try {
+        const clients = await Promise.all([
+          googleDriveOAuth.getAuthorizedOAuthClient(),
+          googleDriveOAuth.getAuthorizedOAuthClient(),
+          googleDriveOAuth.getAuthorizedOAuthClient(),
+          googleDriveOAuth.getAuthorizedOAuthClient(),
+          googleDriveOAuth.getAuthorizedOAuthClient(),
+        ]);
+        assert.strictEqual(mockOAuthBehavior.refreshCalls, 1, 'Expected exactly 1 upstream refresh call across 5 concurrent callers');
+        clients.forEach((c) => {
+          assert.strictEqual(c.credentials.access_token, 'mock-refreshed-access-token');
+        });
+      } finally {
+        mockOAuthBehavior.mode = 'valid';
+      }
+    });
+
+    await test('4.4 Transient 503 during OAuth refresh retries safely and preserves unrotated refresh token', async () => {
+      const stored = GoogleDriveCredential.getMemoryDriveCredential();
+      const origRefreshCipher = stored.encryptedRefreshToken;
+      GoogleDriveCredential.setMemoryDriveCredential({
+        ...stored,
+        encryptedAccessToken: null,
+        accessTokenExpiresAt: new Date(Date.now() - 5000),
+      });
+
+      googleDriveOAuth.setRefreshRetryDelayMs(5);
+      mockOAuthBehavior.refreshCalls = 0;
+      mockOAuthBehavior.mode = 'transient_once';
+      mockOAuthBehavior.transientFailuresLeft = 2;
+      try {
+        const client = await googleDriveOAuth.getAuthorizedOAuthClient();
+        assert.strictEqual(mockOAuthBehavior.refreshCalls, 3, 'Expected 2 transient retries + 1 succeeding call');
+        assert.strictEqual(client.credentials.access_token, 'mock-refreshed-access-token');
+        const after = GoogleDriveCredential.getMemoryDriveCredential();
+        assert.strictEqual(after.status, 'connected');
+        assert.strictEqual(after.encryptedRefreshToken, origRefreshCipher, 'Unrotated refresh token must remain untouched');
+      } finally {
+        mockOAuthBehavior.mode = 'valid';
+        mockOAuthBehavior.transientFailuresLeft = 0;
+        googleDriveOAuth.setRefreshRetryDelayMs(250);
+      }
     });
 
     // -----------------------------------------------------------------------
