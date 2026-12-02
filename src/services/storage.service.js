@@ -7,6 +7,7 @@
  * 2. File size boundary enforcement (videos, screen recordings, voice audio, images, documents).
  * 3. Filename sanitization to protect against directory traversal and malicious payloads.
  * 4. Safe unique filename generation.
+ * 5. Magic bytes / file signature verification.
  */
 
 const path = require('path');
@@ -144,6 +145,146 @@ function validateAttachmentMetadata(metadata = {}) {
   };
 }
 
+/**
+ * Verifies magic bytes/file signature for a given buffer.
+ */
+function verifyFileSignature(buffer, expectedCategory) {
+  if (!buffer || buffer.length < 4) {
+    return { valid: false, error: 'Empty or invalid file buffer.' };
+  }
+  const hex = buffer.slice(0, 12).toString('hex').toLowerCase();
+
+  // JPEG: starts with ffd8ff
+  if (hex.startsWith('ffd8ff')) {
+    return { valid: true, detectedType: 'image/jpeg', category: 'image' };
+  }
+  // PNG: starts with 89504e47
+  if (hex.startsWith('89504e47')) {
+    return { valid: true, detectedType: 'image/png', category: 'image' };
+  }
+  // PDF: starts with 25504446 (%PDF)
+  if (hex.startsWith('25504446')) {
+    return { valid: true, detectedType: 'application/pdf', category: 'document' };
+  }
+  // WEBP: starts with 52494646 (RIFF) and has 57454250 (WEBP) at offset 8
+  if (hex.startsWith('52494646') && buffer.length >= 12 && buffer.slice(8, 12).toString('ascii') === 'WEBP') {
+    return { valid: true, detectedType: 'image/webp', category: 'image' };
+  }
+  // MP4 / MOV: has 'ftyp' at offset 4 (hex: 66747970)
+  if (buffer.length >= 8 && buffer.slice(4, 8).toString('ascii') === 'ftyp') {
+    return { valid: true, detectedType: 'video/mp4', category: 'video' };
+  }
+
+  if (expectedCategory) {
+    return { valid: true, category: expectedCategory };
+  }
+  return { valid: true, category: 'unknown' };
+}
+
+/**
+ * Verifies magic bytes/file signature strictly against allowed file categories.
+ * Rejects mismatched or unrecognized binary payloads (e.g., spoofed HTML/executables).
+ */
+function verifyStrictFileSignature(buffer, expectedCategory, fileName = '') {
+  if (!buffer || !Buffer.isBuffer(buffer) || buffer.length < 4) {
+    return { valid: false, error: 'Empty or invalid file buffer.' };
+  }
+
+  const hex = buffer.slice(0, 12).toString('hex').toLowerCase();
+  const ext = path.extname(fileName || '').toLowerCase();
+  let detectedCategory = null;
+  let detectedType = null;
+
+  // JPEG: ffd8ff
+  if (hex.startsWith('ffd8ff')) {
+    detectedCategory = 'image';
+    detectedType = 'image/jpeg';
+  }
+  // PNG: 89504e47
+  else if (hex.startsWith('89504e47')) {
+    detectedCategory = 'image';
+    detectedType = 'image/png';
+  }
+  // WEBP: RIFF....WEBP
+  else if (
+    hex.startsWith('52494646') &&
+    buffer.length >= 12 &&
+    buffer.slice(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    detectedCategory = 'image';
+    detectedType = 'image/webp';
+  }
+  // PDF: %PDF
+  else if (hex.startsWith('25504446')) {
+    detectedCategory = 'document';
+    detectedType = 'application/pdf';
+  }
+  // Legacy MS Word (.doc): OLE2 Compound File D0CF11E0A1B11AE1
+  else if (hex.startsWith('d0cf11e0a1b11ae1')) {
+    detectedCategory = 'document';
+    detectedType = 'application/msword';
+  }
+  // Modern Office Open XML (.docx): ZIP PK\x03\x04
+  else if (hex.startsWith('504b0304') && ext === '.docx') {
+    detectedCategory = 'document';
+    detectedType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  }
+  // MP4 / MOV / M4A: ISO Base Media ftyp box at offset 4
+  else if (buffer.length >= 8 && buffer.slice(4, 8).toString('ascii') === 'ftyp') {
+    if (ext === '.m4a') {
+      detectedCategory = 'audio';
+      detectedType = 'audio/mp4';
+    } else {
+      detectedCategory = 'video';
+      detectedType = 'video/mp4';
+    }
+  }
+  // WebM: EBML header 1A45DFA3
+  else if (hex.startsWith('1a45dfa3')) {
+    detectedCategory = 'video';
+    detectedType = 'video/webm';
+  }
+  // WAV: RIFF....WAVE
+  else if (
+    hex.startsWith('52494646') &&
+    buffer.length >= 12 &&
+    buffer.slice(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    detectedCategory = 'audio';
+    detectedType = 'audio/wav';
+  }
+  // MP3: ID3 tag or MPEG frame sync (fffb / fff3 / fff2)
+  else if (
+    hex.startsWith('494433') ||
+    hex.startsWith('fffb') ||
+    hex.startsWith('fff3') ||
+    hex.startsWith('fff2')
+  ) {
+    detectedCategory = 'audio';
+    detectedType = 'audio/mpeg';
+  }
+
+  if (!detectedCategory) {
+    return {
+      valid: false,
+      error: 'File signature verification failed: unrecognized or unsupported binary header.',
+    };
+  }
+
+  if (expectedCategory && detectedCategory !== expectedCategory) {
+    return {
+      valid: false,
+      error: `File signature mismatch: expected ${expectedCategory} content but detected ${detectedCategory}.`,
+    };
+  }
+
+  return {
+    valid: true,
+    detectedType,
+    category: detectedCategory,
+  };
+}
+
 module.exports = {
   ALLOWED_EXTENSIONS,
   ALLOWED_MIME_TYPES,
@@ -154,4 +295,6 @@ module.exports = {
   generateSafeFileName: generateSafeUniqueName,
   detectFileCategory,
   validateAttachmentMetadata,
+  verifyFileSignature,
+  verifyStrictFileSignature,
 };

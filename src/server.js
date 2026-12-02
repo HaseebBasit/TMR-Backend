@@ -1,10 +1,11 @@
 const express = require('express');
 const cors = require('cors');
+const path = require('path');
 const dotenv = require('dotenv');
 const { connectDB, getConnectionStatus, closeDB } = require('./config/db');
 const { csrfProtection, ALLOWED_ORIGINS } = require('./middleware/csrf');
 
-dotenv.config();
+dotenv.config({ path: path.resolve(__dirname, '../.env') });
 
 const app = express();
 
@@ -48,7 +49,17 @@ app.use(
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Department', 'X-Department-Context'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-Requested-With',
+      'X-Department',
+      'X-Department-Context',
+      'Content-Range',
+      'X-Upload-Offset',
+      'X-File-Name',
+    ],
+    exposedHeaders: ['X-Upload-Offset', 'Range'],
   })
 );
 
@@ -196,7 +207,11 @@ const startServer = async () => {
       await connectDB();
     } catch (err) {
       console.error(`[Backend Startup Error] ${err.message}`);
-      if (process.env.NODE_ENV === 'production') {
+      if (
+        process.env.NODE_ENV === 'production' ||
+        process.env.LOCAL_STAGING_ISOLATION === 'true' ||
+        process.env.STAGING_DEPLOYMENT_MODE === 'true'
+      ) {
         process.exit(1);
       }
       return null;

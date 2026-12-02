@@ -18,6 +18,7 @@ process.env.NODE_ENV = 'test';
 const mongoose = require('mongoose');
 const {
   parseMongoUri,
+  resolveConnectionUri,
   validateDatabaseTarget,
   sanitizeUri,
   PRODUCTION_DB_NAME,
@@ -243,6 +244,57 @@ async function runIsolationTestSuite() {
   assert(
     validTestResult.valid && validTestResult.dbName === 'tameer_rekhta_test',
     'Test 2.10: TEST_USE_LIVE_DB=true permits dedicated test database "tameer_rekhta_test"'
+  );
+
+  // 2.11 Hosted staging mode (NODE_ENV=production + STAGING_DEPLOYMENT_MODE=true) accepts staging DB
+  const hostedStagingValid = validateDatabaseTarget(stagingUri, {
+    NODE_ENV: 'production',
+    STAGING_DEPLOYMENT_MODE: 'true',
+  });
+  assert(
+    hostedStagingValid.valid && hostedStagingValid.dbName === STAGING_DB_NAME,
+    'Test 2.11: NODE_ENV=production + STAGING_DEPLOYMENT_MODE=true accepts "tameer_rekhta_staging"'
+  );
+
+  // 2.12 Hosted staging mode (NODE_ENV=production + STAGING_DEPLOYMENT_MODE=true) forbids production DB
+  try {
+    validateDatabaseTarget(prodUri, {
+      NODE_ENV: 'production',
+      STAGING_DEPLOYMENT_MODE: 'true',
+    });
+    assert(false, 'Test 2.12: Hosted staging mode must reject production database');
+  } catch (err) {
+    assert(
+      err.message.includes('[FATAL ISOLATION EXCEPTION]') && err.message.includes('HOSTED_STAGING'),
+      'Test 2.12: NODE_ENV=production + STAGING_DEPLOYMENT_MODE=true strictly forbids "tameer_rekhta"'
+    );
+  }
+
+  // 2.13 Hosted staging mode refuses fallback to MONGODB_URI when STAGING_MONGODB_URI is absent
+  try {
+    resolveConnectionUri({
+      NODE_ENV: 'production',
+      STAGING_DEPLOYMENT_MODE: 'true',
+      MONGODB_URI: prodUri,
+    });
+    assert(false, 'Test 2.13: Hosted staging mode must not fall back to MONGODB_URI');
+  } catch (err) {
+    assert(
+      err.message.includes('Refusing fallback to MONGODB_URI'),
+      'Test 2.13: STAGING_DEPLOYMENT_MODE=true refuses fallback to production MONGODB_URI'
+    );
+  }
+
+  // 2.14 Hosted staging mode resolves STAGING_MONGODB_URI even if MONGODB_URI is present
+  const resolvedHostedStaging = resolveConnectionUri({
+    NODE_ENV: 'production',
+    STAGING_DEPLOYMENT_MODE: 'true',
+    MONGODB_URI: prodUri,
+    STAGING_MONGODB_URI: stagingUri,
+  });
+  assert(
+    resolvedHostedStaging === stagingUri,
+    'Test 2.14: STAGING_DEPLOYMENT_MODE=true selects STAGING_MONGODB_URI exclusively over MONGODB_URI'
   );
 
   // =========================================================================

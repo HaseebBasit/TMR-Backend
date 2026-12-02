@@ -49,16 +49,29 @@ function getEncryptionKey() {
 }
 
 /**
- * Encrypt plaintext string at rest using AES-256-GCM.
- * Format: enc:v1:<iv_hex>:<auth_tag_hex>:<ciphertext_hex>
+ * Derives a dedicated 256-bit key for Google OAuth tokens if configured.
  */
-function encryptAtRest(plaintext) {
+function getDedicatedOAuthTokenKey() {
+  const oauthKey = process.env.GOOGLE_OAUTH_TOKEN_ENCRYPTION_KEY;
+  if (oauthKey && typeof oauthKey === 'string' && oauthKey.trim().length >= 16) {
+    return crypto
+      .createHash('sha256')
+      .update(`rekhta_google_oauth_token_v1:${oauthKey.trim()}`)
+      .digest();
+  }
+  return null;
+}
+
+/**
+ * Encrypt plaintext with a specific 256-bit key using AES-256-GCM.
+ */
+function encryptWithKey(plaintext, key) {
   if (!plaintext || typeof plaintext !== 'string') {
     return plaintext;
   }
 
   const iv = crypto.randomBytes(IV_LENGTH);
-  const cipher = crypto.createCipheriv(ALGORITHM, getEncryptionKey(), iv);
+  const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
 
   let encrypted = cipher.update(plaintext, 'utf8', 'hex');
   encrypted += cipher.final('hex');
@@ -68,10 +81,9 @@ function encryptAtRest(plaintext) {
 }
 
 /**
- * Decrypt ciphertext string at rest using AES-256-GCM.
- * Iterates through candidate keys with tamper-evident authentication tag verification.
+ * Decrypt AES-256-GCM payload trying an ordered array of candidate 256-bit keys.
  */
-function decryptAtRest(cipherPayload) {
+function decryptWithCandidateKeys(cipherPayload, keys) {
   if (!cipherPayload || typeof cipherPayload !== 'string') {
     return cipherPayload;
   }
@@ -91,10 +103,8 @@ function decryptAtRest(cipherPayload) {
   const iv = Buffer.from(ivHex, 'hex');
   const authTag = Buffer.from(tagHex, 'hex');
 
-  const candidates = getCandidateKeys();
   let lastErr = null;
-
-  for (const key of candidates) {
+  for (const key of keys) {
     try {
       const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
       decipher.setAuthTag(authTag);
@@ -109,10 +119,47 @@ function decryptAtRest(cipherPayload) {
   throw new Error(`[EncryptionService] Decryption failed across candidate keys: ${lastErr?.message}`);
 }
 
+/**
+ * Encrypt plaintext string at rest using AES-256-GCM.
+ * Format: enc:v1:<iv_hex>:<auth_tag_hex>:<ciphertext_hex>
+ */
+function encryptAtRest(plaintext) {
+  return encryptWithKey(plaintext, getEncryptionKey());
+}
+
+/**
+ * Decrypt ciphertext string at rest using AES-256-GCM.
+ * Iterates through candidate keys with tamper-evident authentication tag verification.
+ */
+function decryptAtRest(cipherPayload) {
+  return decryptWithCandidateKeys(cipherPayload, getCandidateKeys());
+}
+
+/**
+ * Encrypt OAuth token at rest using GOOGLE_OAUTH_TOKEN_ENCRYPTION_KEY if set,
+ * otherwise falling back to standard at-rest encryption keys.
+ */
+function encryptOAuthToken(plaintext) {
+  const dedicatedKey = getDedicatedOAuthTokenKey();
+  return encryptWithKey(plaintext, dedicatedKey || getEncryptionKey());
+}
+
+/**
+ * Decrypt OAuth token at rest, trying dedicated OAuth key first then candidate keys.
+ */
+function decryptOAuthToken(cipherPayload) {
+  const dedicatedKey = getDedicatedOAuthTokenKey();
+  const candidates = dedicatedKey ? [dedicatedKey, ...getCandidateKeys()] : getCandidateKeys();
+  return decryptWithCandidateKeys(cipherPayload, candidates);
+}
+
 module.exports = {
   encryptAtRest,
   decryptAtRest,
+  encryptOAuthToken,
+  decryptOAuthToken,
   getEncryptionKey,
   getCandidateKeys,
+  getDedicatedOAuthTokenKey,
   PREFIX,
 };

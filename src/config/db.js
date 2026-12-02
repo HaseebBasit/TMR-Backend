@@ -121,6 +121,46 @@ function parseMongoUri(uri) {
   };
 }
 
+function isHostedStagingDeployment(env = process.env) {
+  return String(env.STAGING_DEPLOYMENT_MODE || '').toLowerCase().trim() === 'true';
+}
+
+/**
+ * Resolves the effective MongoDB connection URI for the current environment.
+ * In hosted staging deployment mode (STAGING_DEPLOYMENT_MODE=true) or local
+ * development staging-isolation mode, uses STAGING_MONGODB_URI exclusively and
+ * never falls back to production MONGODB_URI.
+ */
+function resolveConnectionUri(env = process.env) {
+  const nodeEnv = (env.NODE_ENV || 'development').toLowerCase().trim();
+  const isHostedStaging = isHostedStagingDeployment(env);
+  const isLocalStagingIsolation = nodeEnv === 'development' && env.LOCAL_STAGING_ISOLATION === 'true';
+
+  if (isHostedStaging) {
+    if (!env.STAGING_MONGODB_URI || !env.STAGING_MONGODB_URI.trim()) {
+      throw new Error(
+        '[FATAL ISOLATION EXCEPTION]: STAGING_DEPLOYMENT_MODE=true requires explicit STAGING_MONGODB_URI targeting "tameer_rekhta_staging". Refusing fallback to MONGODB_URI.'
+      );
+    }
+    return env.STAGING_MONGODB_URI.trim();
+  }
+
+  if (isLocalStagingIsolation) {
+    if (!env.STAGING_MONGODB_URI || !env.STAGING_MONGODB_URI.trim()) {
+      throw new Error(
+        '[FATAL ISOLATION EXCEPTION]: LOCAL_STAGING_ISOLATION=true requires STAGING_MONGODB_URI targeting "tameer_rekhta_staging". Refusing fallback to MONGODB_URI.'
+      );
+    }
+    return env.STAGING_MONGODB_URI.trim();
+  }
+
+  if (nodeEnv === 'development' && env.STAGING_MONGODB_URI && env.STAGING_MONGODB_URI.trim()) {
+    return env.STAGING_MONGODB_URI.trim();
+  }
+
+  return env.MONGODB_URI;
+}
+
 /**
  * Validates the target database against production and staging isolation policies.
  * Throws fatal security / isolation exceptions if invariants are violated.
@@ -130,6 +170,11 @@ function validateDatabaseTarget(uri, env = process.env) {
   const isProduction = nodeEnv === 'production';
   const isStaging = nodeEnv === 'staging';
   const isTest = nodeEnv === 'test';
+  const isDevelopment = nodeEnv === 'development';
+  const isHostedStaging = isHostedStagingDeployment(env);
+  const isLocalStagingIsolation =
+    isDevelopment && (env.LOCAL_STAGING_ISOLATION === 'true' || Boolean(env.STAGING_MONGODB_URI && env.STAGING_MONGODB_URI.trim()));
+  const isExplicitStagingTarget = isStaging || isLocalStagingIsolation || isHostedStaging;
   const testUseLiveDb = env.TEST_USE_LIVE_DB === 'true';
 
   const parsed = parseMongoUri(uri);
@@ -140,18 +185,19 @@ function validateDatabaseTarget(uri, env = process.env) {
 
   const targetDb = parsed.dbName;
 
-  // 1. ISOLATION GUARD: Staging or Test Mode MUST NEVER target the production database
-  if (isStaging || isTest) {
+  // 1. ISOLATION GUARD: Staging, Hosted Staging, Test, or Local Development must NEVER silently target production database
+  if (isExplicitStagingTarget || isTest || (isDevelopment && env.ALLOW_PRODUCTION_DB_IN_DEV !== 'true')) {
     if (targetDb === PRODUCTION_DB_NAME) {
       const sanitized = sanitizeUri(uri);
-      const fatalMsg = `[FATAL ISOLATION EXCEPTION]: Connection to production database "${PRODUCTION_DB_NAME}" is strictly forbidden in ${nodeEnv.toUpperCase()} environment! Execution immediately aborted. (Target: ${sanitized})`;
+      const envLabel = isHostedStaging ? 'HOSTED_STAGING' : nodeEnv.toUpperCase();
+      const fatalMsg = `[FATAL ISOLATION EXCEPTION]: Connection to production database "${PRODUCTION_DB_NAME}" is strictly forbidden in ${envLabel} environment! Execution immediately aborted. (Target: ${sanitized})`;
       console.error(fatalMsg);
       throw new Error(fatalMsg);
     }
   }
 
-  // 2. STAGING INTEGRITY GUARD: Staging MUST explicitly target "tameer_rekhta_staging"
-  if (isStaging) {
+  // 2. STAGING INTEGRITY GUARD: Staging, Local Staging Isolation & Hosted Staging MUST explicitly target "tameer_rekhta_staging"
+  if (isExplicitStagingTarget) {
     if (!parsed.hasExplicitDb || targetDb !== STAGING_DB_NAME) {
       const fatalMsg = `[FATAL ISOLATION EXCEPTION]: Staging environment requires database name to be exactly "${STAGING_DB_NAME}". Provided target: "${targetDb || 'MISSING'}".`;
       console.error(fatalMsg);
@@ -159,8 +205,8 @@ function validateDatabaseTarget(uri, env = process.env) {
     }
   }
 
-  // 3. PRODUCTION INTEGRITY GUARD: Production MUST explicitly target "tameer_rekhta"
-  if (isProduction) {
+  // 3. PRODUCTION INTEGRITY GUARD: Production (non-staging) MUST explicitly target "tameer_rekhta"
+  if (isProduction && !isHostedStaging) {
     if (!parsed.hasExplicitDb || targetDb !== PRODUCTION_DB_NAME) {
       const fatalMsg = `[CRITICAL DATABASE ERROR]: Production environment requires database name to be exactly "${PRODUCTION_DB_NAME}". Provided target: "${targetDb || 'MISSING'}".`;
       console.error(fatalMsg);
@@ -216,10 +262,14 @@ const closeDB = async (force = false) => {
 };
 
 const connectDB = async () => {
-  const uri = process.env.MONGODB_URI;
   const isProduction = process.env.NODE_ENV === 'production';
   const isStaging = process.env.NODE_ENV === 'staging';
   const isTest = process.env.NODE_ENV === 'test';
+  const isHostedStaging = isHostedStagingDeployment(process.env);
+  const isLocalStagingIsolation =
+    (process.env.NODE_ENV || 'development').toLowerCase().trim() === 'development' &&
+    process.env.LOCAL_STAGING_ISOLATION === 'true';
+  const isExplicitStagingTarget = isStaging || isLocalStagingIsolation || isHostedStaging;
   const useLiveDBInTest = process.env.TEST_USE_LIVE_DB === 'true';
 
   // 1. Test Isolation Guard: Block live database connection during test mode unless TEST_USE_LIVE_DB === 'true'
@@ -230,11 +280,13 @@ const connectDB = async () => {
     return null;
   }
 
+  const uri = resolveConnectionUri(process.env);
+
   // 2. Missing URI Check
   if (!uri || uri.trim() === '') {
-    if (isProduction || isStaging) {
-      databaseMode = isProduction ? 'production_misconfigured' : 'staging_misconfigured';
-      const fatalMsg = `[CRITICAL DATABASE ERROR] MONGODB_URI is required in ${process.env.NODE_ENV} environment. Application refusing to start in unsafe in-memory mode.`;
+    if (isProduction || isExplicitStagingTarget) {
+      databaseMode = isProduction && !isHostedStaging ? 'production_misconfigured' : 'staging_misconfigured';
+      const fatalMsg = `[CRITICAL DATABASE ERROR] Database URI is required in ${process.env.NODE_ENV || 'development'} environment. Application refusing to start in unsafe in-memory mode.`;
       console.error(fatalMsg);
       throw new Error(fatalMsg);
     }
@@ -264,15 +316,29 @@ const connectDB = async () => {
       autoCreate: false,
     });
 
+    const connectedDbName = conn.connection.name;
+    if ((!isProduction || isHostedStaging) && connectedDbName === PRODUCTION_DB_NAME) {
+      await mongoose.disconnect().catch(() => null);
+      throw new Error(
+        `[FATAL ISOLATION EXCEPTION]: Post-connect check detected production database "${PRODUCTION_DB_NAME}" in ${isHostedStaging ? 'staging deployment' : 'non-production'} mode. Connection terminated.`
+      );
+    }
+    if (isExplicitStagingTarget && connectedDbName !== STAGING_DB_NAME) {
+      await mongoose.disconnect().catch(() => null);
+      throw new Error(
+        `[FATAL ISOLATION EXCEPTION]: Expected staging database "${STAGING_DB_NAME}", connected to "${connectedDbName}". Connection terminated.`
+      );
+    }
+
     isConnected = true;
     databaseMode = 'online';
     console.log(`[Backend DB] MongoDB Connected: ${conn.connection.host} / ${conn.connection.name}`);
     return conn;
   } catch (err) {
     isConnected = false;
-    if (isProduction || isStaging) {
-      databaseMode = isProduction ? 'production_connection_failed' : 'staging_connection_failed';
-      const fatalErr = `[CRITICAL DATABASE ERROR] ${process.env.NODE_ENV.toUpperCase()} MongoDB Connection Failed: ${err.message}`;
+    if (isProduction || isExplicitStagingTarget) {
+      databaseMode = isProduction && !isHostedStaging ? 'production_connection_failed' : 'staging_connection_failed';
+      const fatalErr = `[CRITICAL DATABASE ERROR] ${(isHostedStaging ? 'HOSTED_STAGING' : (process.env.NODE_ENV || 'development').toUpperCase())} MongoDB Connection Failed: ${err.message}`;
       console.error(fatalErr);
       throw new Error(fatalErr);
     }
@@ -306,7 +372,9 @@ module.exports = {
   closeDB,
   sanitizeUri,
   parseMongoUri,
+  resolveConnectionUri,
   validateDatabaseTarget,
+  isHostedStagingDeployment,
   PRODUCTION_DB_NAME,
   STAGING_DB_NAME,
 };

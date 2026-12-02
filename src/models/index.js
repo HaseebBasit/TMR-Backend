@@ -25,6 +25,7 @@ const Expense = require('./Expense');
 const Budget = require('./Budget');
 const Announcement = require('./Announcement');
 const EmergencyCredential = require('./EmergencyCredential');
+const GoogleDriveCredential = require('./GoogleDriveCredential');
 
 module.exports = {
   User,
@@ -45,4 +46,5 @@ module.exports = {
   Budget,
   Announcement,
   EmergencyCredential,
+  GoogleDriveCredential,
 };
