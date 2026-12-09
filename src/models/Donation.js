@@ -7,7 +7,7 @@ const DonationSchema = new mongoose.Schema(
     referenceNumber: { type: String, required: true, index: true },
     donorName: { type: String, required: true, trim: true },
     donorEmail: { type: String, required: true, lowercase: true, trim: true, index: true },
-    donorPhone: { type: String, required: true, trim: true },
+    donorPhone: { type: String, default: '', trim: true },
     amount: { type: Number, required: true, min: 1 },
     currency: { type: String, default: 'PKR' },
     paymentMethod: { type: String, required: true, index: true },

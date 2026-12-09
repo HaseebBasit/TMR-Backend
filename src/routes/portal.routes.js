@@ -2826,6 +2826,7 @@ router.post('/tasks/:id/submit', protect, async (req, res) => {
         : `Deliverable v${nextVersion} submitted successfully and queued for tester review.`,
       task,
       version: nextVersion,
+      forwardedToMedia,
     });
   } catch (err) {
     return res.status(500).json({ success: false, error: 'Failed to submit work.' });
