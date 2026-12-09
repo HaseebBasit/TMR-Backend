@@ -1,12 +1,33 @@
 const mongoose = require('mongoose');
 
+const SharingHistoryEntrySchema = new mongoose.Schema(
+  {
+    department: { type: String, required: true, trim: true },
+    action: { type: String, enum: ['shared', 'revoked'], required: true },
+    by: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    byName: { type: String, trim: true, default: '' },
+    note: { type: String, trim: true, default: '' },
+    timestamp: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
 const MediaAssetSchema = new mongoose.Schema(
   {
     title: { type: String, required: true, trim: true },
     description: { type: String, trim: true, default: '' },
     caption: { type: String, trim: true, default: '' },
-    department: { type: String, default: 'Media', index: true },
+    altText: { type: String, trim: true, default: '' },
+    galleryCategory: {
+      type: String,
+      enum: ['food', 'orphanage', 'events', 'others'],
+      default: 'others',
+      index: true,
+    },
+    department: { type: String, default: 'Media', trim: true, index: true },
     departmentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Department' },
+    sharedWithDepartments: [{ type: String, trim: true }],
+    sharingHistory: [SharingHistoryEntrySchema],
     fileType: {
       type: String,
       enum: ['image', 'video', 'document', 'audio'],
@@ -40,7 +61,7 @@ const MediaAssetSchema = new mongoose.Schema(
       default: 'internal',
       index: true,
     },
-    // Internal Management Portal Publication Status (Standalone - No Public Sync)
+    // Portal & Website Publication Status (Defaults strictly private/unpublished)
     publicationStatus: {
       type: String,
       enum: ['draft', 'pending_review', 'published', 'archived'],
@@ -52,7 +73,6 @@ const MediaAssetSchema = new mongoose.Schema(
     publishedAt: { type: Date },
     uploadedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     uploadedByName: { type: String, trim: true, required: true },
-    // Backward-compatibility and workflow fields
     approvalStatus: {
       type: String,
       enum: ['pending', 'approved', 'rejected'],
@@ -60,6 +80,9 @@ const MediaAssetSchema = new mongoose.Schema(
       index: true,
     },
     publishedToWebsite: { type: Boolean, default: false, index: true },
+    websitePublishedAt: { type: Date },
+    websitePublishedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    websitePublishedByName: { type: String, trim: true },
     archived: { type: Boolean, default: false, index: true },
     archivedAt: { type: Date },
     archivedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
@@ -70,8 +93,10 @@ const MediaAssetSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-// High-performance compound indexes for portal gallery and departmental audits
+// Compound indexes for portal gallery, department sharing, and public website queries
 MediaAssetSchema.index({ department: 1, publicationStatus: 1, archived: 1 });
+MediaAssetSchema.index({ sharedWithDepartments: 1, archived: 1, createdAt: -1 });
+MediaAssetSchema.index({ approvalStatus: 1, publishedToWebsite: 1, visibility: 1, archived: 1, createdAt: -1 });
 MediaAssetSchema.index({ fileType: 1, archived: 1 });
 MediaAssetSchema.index({ createdAt: -1 });
 

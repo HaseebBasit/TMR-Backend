@@ -298,6 +298,7 @@ const dbMocks = {
 
 const origMediaCreate = MediaAsset.create.bind(MediaAsset);
 const origMediaFindById = MediaAsset.findById.bind(MediaAsset);
+const origMediaFindOne = MediaAsset.findOne.bind(MediaAsset);
 const origMediaFind = MediaAsset.find.bind(MediaAsset);
 const origMediaCount = MediaAsset.countDocuments.bind(MediaAsset);
 const origMediaDelete = MediaAsset.findByIdAndDelete.bind(MediaAsset);
@@ -329,6 +330,15 @@ function installModelMocks() {
 
   MediaAsset.findById = async (id) => {
     return dbMocks.media.get(String(id)) || null;
+  };
+
+  MediaAsset.findOne = async (filter = {}) => {
+    for (const d of dbMocks.media.values()) {
+      if (filter.archived?.$ne === true && d.archived === true) continue;
+      if (filter.driveFileId && d.driveFileId !== filter.driveFileId) continue;
+      return d;
+    }
+    return null;
   };
 
   MediaAsset.find = (query = {}) => {
@@ -368,6 +378,7 @@ function installModelMocks() {
 function restoreModelMocks() {
   MediaAsset.create = origMediaCreate;
   MediaAsset.findById = origMediaFindById;
+  MediaAsset.findOne = origMediaFindOne;
   MediaAsset.find = origMediaFind;
   MediaAsset.countDocuments = origMediaCount;
   MediaAsset.findByIdAndDelete = origMediaDelete;
@@ -879,15 +890,22 @@ async function runTests() {
       persistedDriveFileId = putJson.driveFileId;
     });
 
-    await test('5.4 Private view and download require authentication and stream file bytes safely', async () => {
+    await test('5.4 Private view and download enforce auth & department sharing and stream bytes safely', async () => {
       const unauthView = await fetch(`${baseUrl}/${persistedAssetId}/view`);
       assert.strictEqual(unauthView.status, 401);
 
       const unauthDownload = await fetch(`${baseUrl}/${persistedAssetId}/download`);
       assert.strictEqual(unauthDownload.status, 401);
 
-      const authView = await fetch(`${baseUrl}/${persistedAssetId}/view`, {
+      // Unshared Welfare user must be denied (403)
+      const unsharedView = await fetch(`${baseUrl}/${persistedAssetId}/view`, {
         headers: { Authorization: `Bearer ${tokens.welfareMember}` },
+      });
+      assert.strictEqual(unsharedView.status, 403);
+
+      // Owning Media department member can view & download
+      const authView = await fetch(`${baseUrl}/${persistedAssetId}/view`, {
+        headers: { Authorization: `Bearer ${tokens.mediaMember}` },
       });
       assert.strictEqual(authView.status, 200);
       assert(authView.headers.get('content-disposition').startsWith('inline;'));
@@ -896,7 +914,7 @@ async function runTests() {
       assert(viewBytes.equals(validJpegBuffer));
 
       const authDownload = await fetch(`${baseUrl}/${persistedAssetId}/download`, {
-        headers: { Authorization: `Bearer ${tokens.welfareMember}` },
+        headers: { Authorization: `Bearer ${tokens.mediaMember}` },
       });
       assert.strictEqual(authDownload.status, 200);
       assert(authDownload.headers.get('content-disposition').startsWith('attachment;'));
@@ -1013,9 +1031,9 @@ async function runTests() {
       assert.strictEqual(compRes2.status, 201);
       const compJson2 = await compRes2.json();
 
-      // Verify GET /api/media returns private view URL, never a direct Drive URL
+      // Verify GET /api/media returns private view URL for authorized Media department, never a direct Drive URL
       const listRes = await fetch(`${baseUrl}`, {
-        headers: { Authorization: `Bearer ${tokens.welfareMember}` },
+        headers: { Authorization: `Bearer ${tokens.mediaMember}` },
       });
       assert.strictEqual(listRes.status, 200);
       const listJson = await listRes.json();

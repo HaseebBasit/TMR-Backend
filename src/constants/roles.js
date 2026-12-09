@@ -461,9 +461,16 @@ function hasCapability(user, capability, context = {}) {
     return false;
   }
 
-  // 15. Media Gallery Publish: EXCLUSIVE TO MEDIA DEPARTMENT HEAD ONLY!
+  // 15. Media Gallery Publish: Media Department Head and Media Director only
   if (capability === CAPABILITIES.MEDIA_GALLERY_PUBLISH) {
-    return role === TECHNICAL_ROLES.DEPT_MEDIA && designation === OPERATIONAL_DESIGNATIONS.HEAD;
+    return (
+      role === TECHNICAL_ROLES.DEPT_MEDIA &&
+      [
+        OPERATIONAL_DESIGNATIONS.HEAD,
+        OPERATIONAL_DESIGNATIONS.DIRECTOR,
+        OPERATIONAL_DESIGNATIONS.DIRECTOR_GRAPHICS,
+      ].includes(designation)
+    );
   }
 
   // 16. Media Gallery Upload

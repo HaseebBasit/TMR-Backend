@@ -284,6 +284,7 @@ const dbMocks = {
 
 const origMediaCreate = MediaAsset.create.bind(MediaAsset);
 const origMediaFindById = MediaAsset.findById.bind(MediaAsset);
+const origMediaFindOne = MediaAsset.findOne.bind(MediaAsset);
 const origMediaFind = MediaAsset.find.bind(MediaAsset);
 const origMediaCount = MediaAsset.countDocuments.bind(MediaAsset);
 const origMediaDelete = MediaAsset.findByIdAndDelete.bind(MediaAsset);
@@ -309,6 +310,14 @@ function installModelMocks() {
     return doc;
   };
   MediaAsset.findById = async (id) => dbMocks.media.get(String(id)) || null;
+  MediaAsset.findOne = async (filter = {}) => {
+    for (const d of dbMocks.media.values()) {
+      if (filter.archived?.$ne === true && d.archived === true) continue;
+      if (filter.driveFileId && d.driveFileId !== filter.driveFileId) continue;
+      return d;
+    }
+    return null;
+  };
   MediaAsset.find = (query = {}) => {
     const items = Array.from(dbMocks.media.values()).filter((d) => {
       if (query.archived?.$ne === true && d.archived === true) return false;
@@ -341,6 +350,7 @@ function installModelMocks() {
 function restoreModelMocks() {
   MediaAsset.create = origMediaCreate;
   MediaAsset.findById = origMediaFindById;
+  MediaAsset.findOne = origMediaFindOne;
   MediaAsset.find = origMediaFind;
   MediaAsset.countDocuments = origMediaCount;
   MediaAsset.findByIdAndDelete = origMediaDelete;
@@ -1154,9 +1164,9 @@ async function runTests() {
         assert.strictEqual(r2Sess.provider, 'r2');
         assert(!String(r2Sess.uploadUrl).includes('/api/media/google-drive/upload/'), 'R2 uses S3 presigned URL');
 
-        // Existing Google Drive asset view route STILL streams via Drive even while active upload provider is R2!
+        // Existing Google Drive asset view route STILL streams via Drive for owning department even while active upload provider is R2!
         const viewRes = await fetch(`${baseUrl}/${driveAsset._id.toString()}/view`, {
-          headers: { Authorization: `Bearer ${tokens.welfareMember}` },
+          headers: { Authorization: `Bearer ${tokens.mediaMember}` },
         });
         assert.strictEqual(viewRes.status, 200);
         assert.strictEqual(viewRes.headers.get('content-type'), 'video/mp4');

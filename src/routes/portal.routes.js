@@ -48,6 +48,9 @@ const {
   markAllNotificationsRead,
   deleteNotification,
 } = require('../services/notification.service');
+const { sendEmail } = require('../services/email.service');
+
+const escapeRegex = (str) => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // ---------------------------------------------------------------------------
 // In-Memory Task & Department Stores for Offline/Controlled Config Mode
@@ -912,6 +915,133 @@ router.patch('/super-admin/users/:id', protect, authorize('super_admin'), async 
 });
 
 /**
+ * @route   POST /api/super-admin/users/:id/reset-password
+ * @desc    Issue a one-time password reset link for a user (emailed when SMTP is configured,
+ *          always returned so the Super Admin can share it manually). Signs the user out everywhere.
+ * @access  Protected (Super Admin Only)
+ */
+router.post('/super-admin/users/:id/reset-password', protect, authorize('super_admin'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    let user = null;
+    try {
+      user = await User.findById(id);
+    } catch {}
+    if (!user) user = getMemoryUser(id);
+    if (!user) {
+      return res.status(404).json({ success: false, error: 'User record not found.' });
+    }
+    if (user.role === 'super_admin') {
+      return res.status(400).json({
+        success: false,
+        error: 'Super Admin passwords can only be changed by the account owner.',
+      });
+    }
+
+    const resetToken = crypto.randomBytes(32).toString('hex');
+    user.resetPasswordToken = crypto.createHash('sha256').update(resetToken).digest('hex');
+    user.resetPasswordExpires = Date.now() + 24 * 60 * 60 * 1000; // 24 hours
+    user.tokenVersion = (user.tokenVersion || 0) + 1; // revoke existing sessions
+
+    try {
+      await user.save();
+    } catch {
+      setMemoryUser(user);
+    }
+
+    const resetUrl = `${process.env.FRONTEND_URL || 'http://localhost:3000'}/portal/reset-password?token=${resetToken}`;
+    const shouldEmail = req.body?.sendEmail !== false;
+    let emailed = false;
+    if (shouldEmail) {
+      const result = await sendEmail({
+        to: user.email,
+        subject: "Reset your Ta'meer-e-Rekhta portal password",
+        text: `Hello ${user.name},\n\nAn administrator has issued a password reset for your portal account. Set a new password here:\n\n${resetUrl}\n\nThis link expires in 24 hours and can be used once.`,
+      }).catch(() => ({ success: false }));
+      emailed = Boolean(result && result.success && result.mode !== 'disabled_sink');
+    }
+
+    await AuditLog.create({
+      actorId: req.user.id || req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: 'ADMIN_PASSWORD_RESET_ISSUED',
+      module: 'SUPER_ADMIN',
+      targetId: id,
+      targetModel: 'User',
+      description: `Super Admin issued a password reset link for ${user.name} (${user.email}).`,
+    }).catch(() => null);
+
+    return res.json({
+      success: true,
+      message: emailed
+        ? `Password reset link emailed to ${user.email}.`
+        : `Password reset link generated for ${user.name}. Share it with them directly.`,
+      resetUrl,
+      emailed,
+      expiresAt: new Date(user.resetPasswordExpires).toISOString(),
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Failed to issue password reset.' });
+  }
+});
+
+/**
+ * @route   DELETE /api/super-admin/users/:id
+ * @desc    Permanently delete a user account. Super Admin accounts and the caller's own
+ *          account cannot be deleted. Requires the account email as confirmation.
+ * @access  Protected (Super Admin Only)
+ */
+router.delete('/super-admin/users/:id', protect, authorize('super_admin'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const confirmEmail = String(req.body?.confirmEmail || '').toLowerCase().trim();
+
+    let user = null;
+    try {
+      user = await User.findById(id);
+    } catch {}
+    if (!user) user = getMemoryUser(id);
+    if (!user) {
+      return res.status(404).json({ success: false, error: 'User record not found.' });
+    }
+
+    const callerId = (req.user.id || req.user._id)?.toString();
+    if ((user._id || user.id)?.toString() === callerId) {
+      return res.status(400).json({ success: false, error: 'You cannot delete your own account.' });
+    }
+    if (user.role === 'super_admin') {
+      return res.status(400).json({ success: false, error: 'Super Admin accounts cannot be deleted.' });
+    }
+    if (!confirmEmail || confirmEmail !== String(user.email).toLowerCase()) {
+      return res.status(400).json({
+        success: false,
+        error: "Confirmation failed: type the user's email address exactly to delete.",
+      });
+    }
+
+    try {
+      await User.deleteOne({ _id: user._id || id });
+    } catch {}
+
+    await AuditLog.create({
+      actorId: req.user.id || req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: 'USER_DELETED_BY_ADMIN',
+      module: 'SUPER_ADMIN',
+      targetId: id,
+      targetModel: 'User',
+      description: `Super Admin permanently deleted user ${user.name} (${user.email}, ${user.role}${user.department ? `, ${user.department}` : ''}).`,
+    }).catch(() => null);
+
+    return res.json({ success: true, message: `${user.name}'s account was deleted.` });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Failed to delete user.' });
+  }
+});
+
+/**
  * @route   GET /api/super-admin/leaves
  * @desc    Get all organization leave requests with summary metrics and filters
  * @access  Protected (Super Admin Only)
@@ -1105,6 +1235,125 @@ router.get('/super-admin/departments', protect, authorize('super_admin'), async 
   });
 
   return res.json({ success: true, departments: departmentsWithMetrics });
+});
+
+/**
+ * @route   GET /api/super-admin/departments/:code
+ * @desc    Single department detail: profile, leadership, members, tasks and leaves
+ * @access  Protected (Super Admin Only)
+ */
+router.get('/super-admin/departments/:code', protect, authorize('super_admin'), async (req, res) => {
+  try {
+    const key = String(req.params.code || '').trim();
+    let dept = null;
+    try {
+      dept = await Department.findOne({
+        $or: [{ code: key.toUpperCase() }, { name: new RegExp(`^${escapeRegex(key)}$`, 'i') }],
+      });
+    } catch {}
+    if (!dept) {
+      return res.status(404).json({ success: false, error: 'Department not found.' });
+    }
+    const doc = dept.toObject ? dept.toObject() : dept;
+    const nameLc = doc.name.toLowerCase();
+    const codeUc = (doc.code || '').toUpperCase();
+
+    let users = [];
+    try {
+      users = await User.find({
+        $or: [
+          { department: new RegExp(`^${escapeRegex(doc.name)}$`, 'i') },
+          { departmentCode: codeUc },
+          { 'memberships.department': new RegExp(`^${escapeRegex(doc.name)}$`, 'i') },
+          { 'memberships.departmentCode': codeUc },
+        ],
+      }).select('name email role designation department departmentCode memberships status region createdAt');
+    } catch {}
+    if (!users || users.length === 0) {
+      users = getMemoryUsersList().filter(
+        (u) =>
+          u.department?.toLowerCase() === nameLc ||
+          u.departmentCode?.toUpperCase() === codeUc ||
+          (Array.isArray(u.memberships) &&
+            u.memberships.some((m) => m.department?.toLowerCase() === nameLc || m.departmentCode?.toUpperCase() === codeUc))
+      );
+    }
+
+    const members = users.map((u) => {
+      const o = u.toObject ? u.toObject() : { ...u };
+      const membership = Array.isArray(o.memberships)
+        ? o.memberships.find((m) => m.department?.toLowerCase() === nameLc || m.departmentCode?.toUpperCase() === codeUc)
+        : null;
+      const isPrimary = o.department?.toLowerCase() === nameLc || o.departmentCode?.toUpperCase() === codeUc;
+      return {
+        id: (o._id || o.id)?.toString(),
+        name: o.name,
+        email: o.email,
+        role: isPrimary ? o.role : membership?.role || o.role,
+        designation: isPrimary ? o.designation : membership?.designation || o.designation,
+        region: membership?.region || o.region || null,
+        status: o.status,
+        isPrimary,
+      };
+    });
+
+    let tasks = [];
+    try {
+      tasks = await Task.find({ $or: [{ department: doc.name }, { departmentCode: codeUc }] })
+        .select('title status priority assignedMemberName dueDate createdAt updatedAt')
+        .sort({ updatedAt: -1 })
+        .limit(50);
+    } catch {}
+    if (!tasks || tasks.length === 0) {
+      tasks = getMemoryTasksList().filter((t) => t.department?.toLowerCase() === nameLc || t.departmentCode === codeUc);
+    }
+
+    let leaves = [];
+    try {
+      leaves = await LeaveRequest.find({ department: new RegExp(`^${escapeRegex(doc.name)}$`, 'i') })
+        .select('memberName leaveType startDate endDate status createdAt')
+        .sort({ createdAt: -1 })
+        .limit(20);
+    } catch {}
+
+    const leadershipRank = ['head', 'head_of_punjab', 'head_of_sindh', 'hr_head', 'head_of_finance', 'director', 'director_graphics', 'hr_director', 'assistant_director', 'coordination_incharge', 'hr_coordination_incharge'];
+    const leadership = members
+      .filter((m) => leadershipRank.includes(normalizeDesignation(m.designation) || ''))
+      .sort((a, b) => leadershipRank.indexOf(normalizeDesignation(a.designation)) - leadershipRank.indexOf(normalizeDesignation(b.designation)));
+
+    const taskStats = {
+      total: tasks.length,
+      active: tasks.filter((t) => !['completed', 'approved'].includes(t.status)).length,
+      inReview: tasks.filter((t) => ['submitted', 'under_review', 'pending_testing', 'under_testing', 'moderation_pending', 'under_moderation', 'awaiting_final_approval'].includes(t.status)).length,
+      completed: tasks.filter((t) => ['completed', 'approved'].includes(t.status)).length,
+    };
+
+    return res.json({
+      success: true,
+      department: {
+        name: doc.name,
+        code: doc.code,
+        description: doc.description || '',
+        status: doc.status,
+        leadName: doc.leadName || leadership[0]?.name || 'Unassigned',
+        leadEmail: doc.leadEmail || leadership[0]?.email || '',
+        regionalLeads: doc.regionalLeads || [],
+        createdAt: doc.createdAt,
+      },
+      leadership,
+      members,
+      memberStats: {
+        total: members.length,
+        active: members.filter((m) => m.status === 'active').length,
+        pending: members.filter((m) => m.status !== 'active').length,
+      },
+      tasks,
+      taskStats,
+      leaves,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Failed to load department details.' });
+  }
 });
 
 /**
@@ -1439,6 +1688,416 @@ router.get('/tasks/moderator-queue', protect, requireModerator, async (req, res)
   }
 });
 
+// ---------------------------------------------------------------------------
+// MEDIA PRODUCTION HANDOFF
+// A submitted deliverable (e.g. a Content Creation script or recording) is forwarded
+// to the Media team. Media can claim it, return it to the submitting member for a fix
+// or re-record (the owning department's leads are informed), escalate it straight to
+// the owning department's head, or mark production complete (head then gives final approval).
+// ---------------------------------------------------------------------------
+const MEDIA_LEAD_DESIGNATIONS = ['head', 'director', 'director_graphics', 'assistant_director', 'coordination_incharge'];
+const DEPT_LEAD_DESIGNATIONS = ['head', 'head_of_punjab', 'head_of_sindh', 'director', 'director_graphics'];
+const ACTIVE_HANDOFF_STATUSES = ['pending', 'in_production'];
+
+function isMediaTeamUser(user) {
+  if (!user) return false;
+  const role = user.activeRole || user.role;
+  if (role === 'dept_media') return true;
+  if ((user.activeDepartment || user.department) === 'Media') return true;
+  return (
+    Array.isArray(user.memberships) &&
+    user.memberships.some((m) => m.department === 'Media' || m.departmentCode === 'MED')
+  );
+}
+
+function isMediaLead(user) {
+  if (!isMediaTeamUser(user)) return false;
+  const desig = normalizeDesignation(user.activeDesignation || user.designation);
+  if (MEDIA_LEAD_DESIGNATIONS.includes(desig || '')) return true;
+  return (
+    Array.isArray(user.memberships) &&
+    user.memberships.some(
+      (m) =>
+        (m.department === 'Media' || m.departmentCode === 'MED') &&
+        MEDIA_LEAD_DESIGNATIONS.includes(normalizeDesignation(m.designation) || '')
+    )
+  );
+}
+
+function isLeadOfDepartment(user, departmentName) {
+  if (!user || !departmentName) return false;
+  const target = departmentName.toLowerCase();
+  const leadDesigs = [...DEPT_LEAD_DESIGNATIONS, 'assistant_director', 'coordination_incharge'];
+  const role = user.activeRole || user.role;
+  const primaryDept = (user.activeDepartment || user.department || DEPT_ROLE_MAP[role]?.name || '').toLowerCase();
+  const desig = normalizeDesignation(user.activeDesignation || user.designation);
+  if (primaryDept === target && leadDesigs.includes(desig || '')) return true;
+  return (
+    Array.isArray(user.memberships) &&
+    user.memberships.some(
+      (m) => m.department?.toLowerCase() === target && leadDesigs.includes(normalizeDesignation(m.designation) || '')
+    )
+  );
+}
+
+/** Active users holding one of `designations` in `departmentName` (primary or membership). */
+async function findDepartmentUsers(departmentName, designations) {
+  if (!departmentName) return [];
+  let users = [];
+  try {
+    users = await User.find({
+      status: 'active',
+      $or: [
+        { department: departmentName, designation: { $in: designations } },
+        { memberships: { $elemMatch: { department: departmentName, designation: { $in: designations } } } },
+      ],
+    }).select('_id name email');
+  } catch {}
+  if (!users || users.length === 0) {
+    users = getMemoryUsersList().filter(
+      (u) =>
+        u.status === 'active' &&
+        ((u.department === departmentName && designations.includes(normalizeDesignation(u.designation) || '')) ||
+          (Array.isArray(u.memberships) &&
+            u.memberships.some(
+              (m) => m.department === departmentName && designations.includes(normalizeDesignation(m.designation) || '')
+            )))
+    );
+  }
+  return users;
+}
+
+async function notifyUsers(users, payload) {
+  const seen = new Set();
+  for (const u of users) {
+    const uid = (u._id || u.id)?.toString();
+    if (!uid || seen.has(uid)) continue;
+    seen.add(uid);
+    await sendNotification({ ...payload, userId: uid }).catch(() => null);
+  }
+}
+
+function pushHandoffHistory(task, user, action, note) {
+  if (!task.mediaHandoff) task.mediaHandoff = {};
+  if (!Array.isArray(task.mediaHandoff.history)) task.mediaHandoff.history = [];
+  task.mediaHandoff.history.push({
+    action,
+    byId: user ? user.id || user._id : undefined,
+    byName: user ? user.name : 'System',
+    note: note || '',
+    at: new Date(),
+  });
+  task.mediaHandoff.updatedAt = new Date();
+}
+
+/** Mutates `task` to enter the Media queue and notifies Media leads. Caller saves. */
+async function forwardTaskToMedia(task, actor, note) {
+  const previousRound = task.mediaHandoff?.round || 0;
+  const history = Array.isArray(task.mediaHandoff?.history) ? task.mediaHandoff.history : [];
+  task.mediaHandoff = {
+    status: 'pending',
+    round: previousRound + 1,
+    forwardedBy: { id: actor.id || actor._id, name: actor.name, role: actor.role },
+    forwardedAt: new Date(),
+    forwardNote: note || '',
+    mediaAssignee: undefined,
+    lastNote: note || '',
+    deliverableUrl: task.mediaHandoff?.deliverableUrl || '',
+    history,
+  };
+  pushHandoffHistory(task, actor, 'forwarded_to_media', note);
+  if (!task.history) task.history = [];
+  task.history.push({
+    status: task.status,
+    updatedBy: actor.name,
+    role: actor.role,
+    notes: `Forwarded to Media team for production (round ${previousRound + 1}).${note ? ' ' + note : ''}`,
+    timestamp: new Date(),
+  });
+
+  const mediaLeads = await findDepartmentUsers('Media', MEDIA_LEAD_DESIGNATIONS);
+  await notifyUsers(mediaLeads, {
+    title: 'New media request',
+    message: `"${task.title}" from ${task.originalDepartment || task.department} needs media production.`,
+    type: 'info',
+    category: 'task',
+    link: '/portal/media?tab=handoffs',
+    dedupKey: `media-handoff:${(task._id || task.id).toString()}:${previousRound + 1}`,
+  });
+}
+
+async function loadTask(id) {
+  let task = null;
+  try {
+    task = await Task.findById(id);
+  } catch {}
+  if (!task) task = memoryTasks.get(id);
+  return task;
+}
+
+async function persistTask(task) {
+  try {
+    if (typeof task.save === 'function') {
+      if (typeof task.markModified === 'function') task.markModified('mediaHandoff');
+      await task.save();
+    } else {
+      setMemoryTask(task);
+    }
+  } catch {
+    setMemoryTask(task);
+  }
+}
+
+/**
+ * @route   GET /api/tasks/media-queue
+ * @desc    Media team queue of handed-off deliverables. ?scope=all includes returned/escalated/completed.
+ * @access  Protected (Media team, Super Admin)
+ */
+router.get('/tasks/media-queue', protect, async (req, res) => {
+  try {
+    if (req.user.role !== 'super_admin' && !isMediaTeamUser(req.user)) {
+      return res.status(403).json({ success: false, error: 'Only the Media team can view the media queue.' });
+    }
+    const statuses =
+      req.query.scope === 'all'
+        ? ['pending', 'in_production', 'returned_to_member', 'escalated_to_head', 'completed']
+        : ACTIVE_HANDOFF_STATUSES;
+
+    let tasks = [];
+    try {
+      tasks = await Task.find({ 'mediaHandoff.status': { $in: statuses } }).sort({ 'mediaHandoff.updatedAt': -1 }).limit(200);
+    } catch {}
+    if (!tasks || tasks.length === 0) {
+      tasks = getMemoryTasksList().filter((t) => statuses.includes(t.mediaHandoff?.status));
+    }
+    return res.json({ success: true, count: tasks.length, tasks, isMediaLead: req.user.role === 'super_admin' || isMediaLead(req.user) });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Failed to load media queue.' });
+  }
+});
+
+/**
+ * @route   POST /api/tasks/:id/media-handoff
+ * @desc    Forward a submitted deliverable to the Media team (or re-forward after a return/escalation)
+ * @access  Protected (Leads of the task's owning department, Super Admin)
+ */
+router.post('/tasks/:id/media-handoff', protect, async (req, res) => {
+  try {
+    const task = await loadTask(req.params.id);
+    if (!task) return res.status(404).json({ success: false, error: 'Task not found.' });
+
+    const owningDept = task.originalDepartment || task.department;
+    if (req.user.role !== 'super_admin' && !isLeadOfDepartment(req.user, owningDept)) {
+      return res.status(403).json({
+        success: false,
+        error: `Only ${owningDept} leadership can forward this task to the Media team.`,
+      });
+    }
+    if (owningDept === 'Media') {
+      return res.status(400).json({ success: false, error: 'This task already belongs to the Media department.' });
+    }
+    if (!Array.isArray(task.submissions) || task.submissions.length === 0) {
+      return res.status(400).json({ success: false, error: 'The member has not submitted any work for this task yet.' });
+    }
+    if (ACTIVE_HANDOFF_STATUSES.includes(task.mediaHandoff?.status)) {
+      return res.status(400).json({ success: false, error: 'This task is already with the Media team.' });
+    }
+
+    const note = String(req.body?.note || '').trim();
+    task.requiresMedia = true;
+    await forwardTaskToMedia(task, req.user, note);
+    await persistTask(task);
+
+    await AuditLog.create({
+      actorId: req.user.id || req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: 'TASK_FORWARDED_TO_MEDIA',
+      module: 'TASK_MANAGEMENT',
+      targetId: req.params.id,
+      targetModel: 'Task',
+      description: `${req.user.name} forwarded '${task.title}' (${owningDept}) to the Media team.`,
+    }).catch(() => null);
+
+    return res.json({ success: true, message: `"${task.title}" was sent to the Media team.`, task });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Failed to forward task to Media.' });
+  }
+});
+
+/**
+ * @route   POST /api/tasks/:id/media-action
+ * @desc    Media team action on a handed-off deliverable:
+ *          claim | return_to_member | escalate_to_head | complete
+ * @access  Protected (Media leads any action; Media members claim, then act on what they claimed; Super Admin)
+ */
+router.post('/tasks/:id/media-action', protect, async (req, res) => {
+  try {
+    const { action } = req.body || {};
+    const note = String(req.body?.note || '').trim();
+    const deliverableUrl = String(req.body?.deliverableUrl || '').trim();
+    const VALID = ['claim', 'return_to_member', 'escalate_to_head', 'complete'];
+    if (!VALID.includes(action)) {
+      return res.status(400).json({ success: false, error: `Action must be one of: ${VALID.join(', ')}.` });
+    }
+
+    const task = await loadTask(req.params.id);
+    if (!task) return res.status(404).json({ success: false, error: 'Task not found.' });
+    if (!task.mediaHandoff || !ACTIVE_HANDOFF_STATUSES.includes(task.mediaHandoff.status)) {
+      return res.status(400).json({ success: false, error: 'This task is not waiting on the Media team.' });
+    }
+
+    const isSuperAdmin = req.user.role === 'super_admin';
+    const lead = isSuperAdmin || isMediaLead(req.user);
+    if (!lead && !isMediaTeamUser(req.user)) {
+      return res.status(403).json({ success: false, error: 'Only the Media team can act on media requests.' });
+    }
+    const callerId = (req.user.id || req.user._id)?.toString();
+    const assigneeId = task.mediaHandoff.mediaAssignee?.id?.toString();
+    if (!lead) {
+      if (action === 'claim' && assigneeId && assigneeId !== callerId) {
+        return res.status(403).json({ success: false, error: `Already claimed by ${task.mediaHandoff.mediaAssignee.name}.` });
+      }
+      if (action !== 'claim' && assigneeId !== callerId) {
+        return res.status(403).json({ success: false, error: 'Claim this request first, or ask a Media lead.' });
+      }
+    }
+    if (['return_to_member', 'escalate_to_head'].includes(action) && !note) {
+      return res.status(400).json({ success: false, error: 'Please explain what needs to change.' });
+    }
+
+    const owningDept = task.originalDepartment || task.department;
+    const taskId = (task._id || task.id).toString();
+    const owningLeads = await findDepartmentUsers(owningDept, DEPT_LEAD_DESIGNATIONS);
+    const memberId = task.assignedTo?.toString();
+    let message = '';
+
+    if (action === 'claim') {
+      task.mediaHandoff.status = 'in_production';
+      task.mediaHandoff.mediaAssignee = { id: req.user.id || req.user._id, name: req.user.name };
+      if (note) task.mediaHandoff.lastNote = note;
+      pushHandoffHistory(task, req.user, 'claimed', note);
+      message = `You are now working on "${task.title}".`;
+    } else if (action === 'return_to_member') {
+      task.mediaHandoff.status = 'returned_to_member';
+      task.mediaHandoff.lastNote = note;
+      task.status = 'revision_requested';
+      task.reviewDetails = {
+        ...(task.reviewDetails?.toObject ? task.reviewDetails.toObject() : task.reviewDetails || {}),
+        reviewerId: req.user.id || req.user._id,
+        reviewerName: `${req.user.name} (Media)`,
+        feedback: note,
+        revisionNotes: note,
+        reviewedAt: new Date(),
+      };
+      pushHandoffHistory(task, req.user, 'returned_to_member', note);
+      if (!task.history) task.history = [];
+      task.history.push({
+        status: 'revision_requested',
+        updatedBy: req.user.name,
+        role: req.user.role,
+        notes: `Media team returned the work for a fix / re-record: ${note}`,
+        timestamp: new Date(),
+      });
+      if (memberId) {
+        await sendNotification({
+          userId: memberId,
+          title: 'Media team needs changes',
+          message: `"${task.title}": ${note}`,
+          type: 'warning',
+          category: 'task',
+          link: '/portal/member?tab=tasks',
+          dedupKey: `media-return:${taskId}:${task.mediaHandoff.round}`,
+        }).catch(() => null);
+      }
+      await notifyUsers(owningLeads, {
+        title: 'Media returned a task to the member',
+        message: `"${task.title}" was sent back to ${task.assignedMemberName || 'the member'} by ${req.user.name}: ${note}`,
+        type: 'info',
+        category: 'task',
+        link: '/portal/department?tab=media',
+        dedupKey: `media-return-head:${taskId}:${task.mediaHandoff.round}`,
+      });
+      message = `Returned to ${task.assignedMemberName || 'the member'}; ${owningDept} leadership was informed.`;
+    } else if (action === 'escalate_to_head') {
+      task.mediaHandoff.status = 'escalated_to_head';
+      task.mediaHandoff.lastNote = note;
+      pushHandoffHistory(task, req.user, 'escalated_to_head', note);
+      if (!task.history) task.history = [];
+      task.history.push({
+        status: task.status,
+        updatedBy: req.user.name,
+        role: req.user.role,
+        notes: `Media team escalated to ${owningDept} head: ${note}`,
+        timestamp: new Date(),
+      });
+      await notifyUsers(owningLeads, {
+        title: 'Media team needs your decision',
+        message: `"${task.title}": ${note}`,
+        type: 'warning',
+        category: 'task',
+        link: '/portal/department?tab=media',
+        dedupKey: `media-escalate:${taskId}:${task.mediaHandoff.round}`,
+      });
+      message = `Sent to ${owningDept} leadership for a decision.`;
+    } else if (action === 'complete') {
+      task.mediaHandoff.status = 'completed';
+      if (note) task.mediaHandoff.lastNote = note;
+      if (deliverableUrl) task.mediaHandoff.deliverableUrl = deliverableUrl;
+      if (!task.mediaHandoff.mediaAssignee?.id) {
+        task.mediaHandoff.mediaAssignee = { id: req.user.id || req.user._id, name: req.user.name };
+      }
+      task.status = 'awaiting_final_approval';
+      pushHandoffHistory(task, req.user, 'completed', note);
+      if (!task.history) task.history = [];
+      task.history.push({
+        status: 'awaiting_final_approval',
+        updatedBy: req.user.name,
+        role: req.user.role,
+        notes: `Media production completed${deliverableUrl ? ` (${deliverableUrl})` : ''}. Awaiting final approval.${note ? ' ' + note : ''}`,
+        timestamp: new Date(),
+      });
+      await notifyUsers(owningLeads, {
+        title: 'Media production finished',
+        message: `"${task.title}" is ready for your final approval.`,
+        type: 'success',
+        category: 'task',
+        link: '/portal/department?tab=media',
+        dedupKey: `media-complete:${taskId}:${task.mediaHandoff.round}`,
+      });
+      if (memberId) {
+        await sendNotification({
+          userId: memberId,
+          title: 'Media production finished',
+          message: `The Media team finished "${task.title}". It is now with your department head.`,
+          type: 'success',
+          category: 'task',
+          link: '/portal/member?tab=tasks',
+          dedupKey: `media-complete-member:${taskId}:${task.mediaHandoff.round}`,
+        }).catch(() => null);
+      }
+      message = `Marked complete; ${owningDept} leadership can now give final approval.`;
+    }
+
+    await persistTask(task);
+
+    await AuditLog.create({
+      actorId: req.user.id || req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: `MEDIA_HANDOFF_${action.toUpperCase()}`,
+      module: 'TASK_MANAGEMENT',
+      targetId: taskId,
+      targetModel: 'Task',
+      description: `${req.user.name} (${action.replace(/_/g, ' ')}) on media request '${task.title}'.${note ? ' Note: ' + note : ''}`,
+    }).catch(() => null);
+
+    return res.json({ success: true, message, task });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Failed to update media request.' });
+  }
+});
+
 /**
  * @route   GET /api/tasks/referrals/incoming
  * @desc    Fetch incoming inter-department task referrals
@@ -1668,8 +2327,6 @@ router.post(
 
       const initialStatus = 'assigned';
       const newTask = {
-        _id: 'tsk_' + Date.now(),
-        id: 'tsk_' + Date.now(),
         title: title.trim(),
         description: description?.trim() || '',
         instructions: instructions?.trim() || description?.trim() || '',
@@ -1694,6 +2351,7 @@ router.post(
           ? [requiredDeliverables]
           : [],
         referenceAttachments: Array.isArray(referenceAttachments) ? referenceAttachments : [],
+        requiresMedia: Boolean(req.body.requiresMedia),
         currentVersion: 0,
         submissions: [],
         referrals: [],
@@ -1714,6 +2372,9 @@ router.post(
       try {
         task = await Task.create(newTask);
       } catch {
+        // Offline fallback: keep the task in memory with a local id
+        const localId = 'tsk_' + Date.now();
+        Object.assign(newTask, { _id: localId, id: localId });
         setMemoryTask(newTask);
         task = newTask;
       }
@@ -2134,6 +2795,13 @@ router.post('/tasks/:id/submit', protect, async (req, res) => {
       timestamp: new Date(),
     });
 
+    // Media production handoff: deliverables flagged for Media go straight to the Media queue
+    let forwardedToMedia = false;
+    if (task.requiresMedia && (task.originalDepartment || task.department) !== 'Media') {
+      await forwardTaskToMedia(task, req.user, notes ? `Member note: ${notes}` : '');
+      forwardedToMedia = true;
+    }
+
     try {
       await task.save();
     } catch {
@@ -2153,7 +2821,9 @@ router.post('/tasks/:id/submit', protect, async (req, res) => {
 
     return res.json({
       success: true,
-      message: `Deliverable v${nextVersion} submitted successfully and queued for tester review.`,
+      message: forwardedToMedia
+        ? `Deliverable v${nextVersion} submitted and sent to the Media team for production.`
+        : `Deliverable v${nextVersion} submitted successfully and queued for tester review.`,
       task,
       version: nextVersion,
     });

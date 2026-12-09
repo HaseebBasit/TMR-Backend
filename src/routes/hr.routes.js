@@ -15,6 +15,7 @@ const {
   Announcement,
 } = require('../models');
 const { sendNotification } = require('../services/notification.service');
+const { sendEmail } = require('../services/email.service');
 const {
   protect,
   authorize,
@@ -610,6 +611,7 @@ router.post('/applications/:id/interview-feedback', protect, async (req, res) =>
     const isAssignedInterviewer =
       application.assignedInterviewer?.toString() === currentUserId ||
       application.interviewDetails?.interviewerId?.toString() === currentUserId ||
+      application.assignedHR?.id?.toString() === currentUserId ||
       (Array.isArray(application.interviewDetails?.interviewers) &&
         application.interviewDetails.interviewers.includes(req.user.name));
     const hasHRManage = hasCapability(req.user, CAPABILITIES.HR_RECRUITMENT_MANAGE);
@@ -748,38 +750,270 @@ router.post('/applications/:id/decision', protect, requireHRRecruitmentManage, a
 });
 
 /**
- * @route   POST /api/hr/applications/:id/interview
- * @desc    Schedule candidate interview
- * @access  Protected (Super Admin, HR Head, HR Director, HR In-charge)
+ * HR recruitment pipeline helpers: who may work a candidate, and the interview invite email.
  */
-router.post('/applications/:id/interview', protect, requireHRRecruitmentManage, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { scheduledAt, interviewers, mode, meetingLink, notes } = req.body;
+function hrCallerId(req) {
+  return (req.user.id || req.user._id)?.toString();
+}
 
-    if (!scheduledAt) {
-      return res.status(400).json({ success: false, error: 'Interview schedule date and time are required.' });
+/** HR leadership (or Super Admin) can work any candidate; other HR staff only the ones assigned to them. */
+function canWorkCandidate(req, application) {
+  if (hasCapability(req.user, CAPABILITIES.HR_RECRUITMENT_MANAGE)) return true;
+  if (req.user.role !== 'hr') return false;
+  return application.assignedHR?.id?.toString() === hrCallerId(req);
+}
+
+function isValidMeetingUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function formatInterviewTime(date) {
+  const d = new Date(date);
+  return d.toLocaleString('en-PK', {
+    timeZone: process.env.ORG_TIMEZONE || 'Asia/Karachi',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function buildInterviewEmail(application, details, senderName) {
+  const when = formatInterviewTime(details.scheduledAt);
+  const duration = details.durationMinutes || 30;
+  const role = application.department || application.areaOfInterest || "Ta'meer-e-Rekhta";
+  const isOnline = (details.mode || 'Online') === 'Online';
+  const lines = [
+    `Dear ${application.fullName},`,
+    '',
+    `Thank you for applying to Ta'meer-e-Rekhta (${role}). We would like to invite you to an interview.`,
+    '',
+    `Date & time: ${when} (Pakistan time)`,
+    `Duration: about ${duration} minutes`,
+    `Format: ${details.mode || 'Online'}`,
+  ];
+  if (isOnline && details.meetingLink) lines.push(`Google Meet link: ${details.meetingLink}`);
+  if (details.notes) lines.push('', details.notes);
+  lines.push(
+    '',
+    'Please reply to this email if you need to reschedule.',
+    '',
+    'Regards,',
+    senderName ? `${senderName}` : 'HR Team',
+    "Human Resources — Ta'meer-e-Rekhta"
+  );
+  const text = lines.join('\n');
+
+  const esc = (v) =>
+    String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  const html = `
+  <div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:0 auto;color:#18181b">
+    <div style="background:#800F35;color:#fff;padding:20px 24px;border-radius:12px 12px 0 0">
+      <div style="font-size:13px;opacity:.85">Ta'meer-e-Rekhta · Human Resources</div>
+      <div style="font-size:20px;font-weight:bold;margin-top:4px">Interview invitation</div>
+    </div>
+    <div style="border:1px solid #e4e4e7;border-top:0;padding:24px;border-radius:0 0 12px 12px">
+      <p>Dear ${esc(application.fullName)},</p>
+      <p>Thank you for applying to Ta'meer-e-Rekhta (${esc(role)}). We would like to invite you to an interview.</p>
+      <table style="width:100%;border-collapse:collapse;margin:16px 0;font-size:14px">
+        <tr><td style="padding:6px 0;color:#71717a;width:120px">Date &amp; time</td><td style="padding:6px 0;font-weight:bold">${esc(when)} (PKT)</td></tr>
+        <tr><td style="padding:6px 0;color:#71717a">Duration</td><td style="padding:6px 0">About ${esc(duration)} minutes</td></tr>
+        <tr><td style="padding:6px 0;color:#71717a">Format</td><td style="padding:6px 0">${esc(details.mode || 'Online')}</td></tr>
+      </table>
+      ${
+        isOnline && details.meetingLink
+          ? `<p style="margin:20px 0"><a href="${esc(details.meetingLink)}" style="background:#800F35;color:#fff;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:bold;display:inline-block">Join Google Meet</a></p>
+             <p style="font-size:12px;color:#71717a;word-break:break-all">${esc(details.meetingLink)}</p>`
+          : ''
+      }
+      ${details.notes ? `<p style="white-space:pre-line">${esc(details.notes)}</p>` : ''}
+      <p>Please reply to this email if you need to reschedule.</p>
+      <p style="margin-top:24px">Regards,<br/>${esc(senderName || 'HR Team')}<br/><span style="color:#71717a">Human Resources — Ta'meer-e-Rekhta</span></p>
+    </div>
+  </div>`;
+
+  return { subject: `Interview invitation — Ta'meer-e-Rekhta (${when})`, text, html };
+}
+
+async function sendInterviewInvite(application, senderName) {
+  const details = application.interviewDetails || {};
+  if (!details.scheduledAt) return { success: false, error: 'No interview time set.' };
+  const mail = buildInterviewEmail(application, details, senderName);
+  const result = await sendEmail({ to: application.email, ...mail }).catch((e) => ({ success: false, error: e.message }));
+  const delivered = Boolean(result && result.success && result.mode !== 'disabled_sink');
+  if (delivered) {
+    application.interviewDetails.inviteSentAt = new Date();
+    application.interviewDetails.inviteSentCount = (application.interviewDetails.inviteSentCount || 0) + 1;
+    application.interviewDetails.inviteSentByName = senderName || '';
+  }
+  return {
+    success: delivered,
+    error: delivered
+      ? null
+      : result?.mode === 'disabled_sink'
+      ? 'Email sending is disabled on this server (EMAIL_DISABLED=true).'
+      : result?.error || 'Email is not configured on the server (SMTP_USER / SMTP_PASS).',
+  };
+}
+
+async function loadApplication(id) {
+  let application = null;
+  try {
+    application = await Application.findById(id);
+  } catch {}
+  if (!application) application = memoryApplications.get(id);
+  return application;
+}
+
+async function saveApplication(application) {
+  try {
+    if (application.save) await application.save();
+    else setMemoryApplication(application);
+  } catch {
+    setMemoryApplication(application);
+  }
+}
+
+/**
+ * @route   POST /api/hr/applications/:id/assign-hr
+ * @desc    HR leadership assigns an HR team member to own a candidate through the pipeline
+ * @access  Protected (Super Admin, HR Head, HR Director, HR Coordination In-charge)
+ */
+router.post('/applications/:id/assign-hr', protect, requireHRRecruitmentManage, async (req, res) => {
+  try {
+    const { hrUserId, note } = req.body || {};
+    if (!hrUserId) {
+      return res.status(400).json({ success: false, error: 'Choose an HR team member to assign.' });
+    }
+    const application = await loadApplication(req.params.id);
+    if (!application) {
+      return res.status(404).json({ success: false, error: 'Application record not found.' });
     }
 
-    let application = null;
+    let hrUser = null;
     try {
-      application = await Application.findById(id);
+      hrUser = await User.findById(hrUserId).select('_id name email role status');
     } catch {}
-    if (!application) application = memoryApplications.get(id);
+    if (!hrUser) hrUser = getMemoryUsersList().find((u) => (u._id || u.id)?.toString() === String(hrUserId));
+    if (!hrUser || hrUser.role !== 'hr') {
+      return res.status(400).json({ success: false, error: 'The selected person is not an HR team member.' });
+    }
+    if (hrUser.status && hrUser.status !== 'active') {
+      return res.status(400).json({ success: false, error: `${hrUser.name}'s account is not active yet.` });
+    }
 
+    application.assignedHR = {
+      id: hrUser._id || hrUser.id,
+      name: hrUser.name,
+      email: hrUser.email,
+      assignedAt: new Date(),
+      assignedById: req.user.id || req.user._id,
+      assignedByName: req.user.name,
+      note: String(note || '').trim(),
+    };
+    if (['submitted', 'pending'].includes(application.status)) application.status = 'under_review';
+    if (!application.statusHistory) application.statusHistory = [];
+    application.statusHistory.push({
+      status: application.status,
+      changedBy: req.user.id || req.user._id,
+      changedByName: req.user.name,
+      changedAt: new Date(),
+      note: `Assigned to ${hrUser.name}${note ? `: ${String(note).trim()}` : ''}.`,
+    });
+    await saveApplication(application);
+
+    const appId = (application._id || application.id).toString();
+    await sendNotification({
+      userId: (hrUser._id || hrUser.id).toString(),
+      title: 'Candidate assigned to you',
+      message: `${req.user.name} assigned ${application.fullName} (${application.department || application.areaOfInterest || 'Applicant'}) to you. Schedule the interview when ready.`,
+      type: 'info',
+      category: 'recruitment',
+      link: `/portal/hr?tab=recruitment&appId=${appId}`,
+      dedupKey: `hr-assign:${appId}:${(hrUser._id || hrUser.id).toString()}:${Date.now()}`,
+    }).catch(() => null);
+
+    await AuditLog.create({
+      actorId: req.user.id || req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: 'RECRUITMENT_HR_ASSIGNED',
+      module: 'HR_MANAGEMENT',
+      targetId: appId,
+      targetModel: 'Application',
+      description: `${req.user.name} assigned candidate ${application.fullName} to ${hrUser.name}.`,
+    }).catch(() => null);
+
+    return res.json({ success: true, message: `${application.fullName} is now assigned to ${hrUser.name}.`, application });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Failed to assign HR team member.' });
+  }
+});
+
+/**
+ * @route   POST /api/hr/applications/:id/interview
+ * @desc    Schedule (or reschedule) a candidate interview with time, duration and Google Meet link.
+ *          With sendInvite=true the candidate is emailed the invitation immediately.
+ * @access  Protected (HR leadership, Super Admin, or the HR member assigned to this candidate)
+ */
+router.post('/applications/:id/interview', protect, authorize('super_admin', 'hr'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { scheduledAt, interviewers, mode, meetingLink, notes, durationMinutes, sendInvite } = req.body || {};
+
+    if (!scheduledAt || Number.isNaN(new Date(scheduledAt).getTime())) {
+      return res.status(400).json({ success: false, error: 'Interview date and time are required.' });
+    }
+    const effectiveMode = ['Online', 'In-Person', 'Phone'].includes(mode) ? mode : 'Online';
+    const link = String(meetingLink || '').trim();
+    if (effectiveMode === 'Online') {
+      if (!link) {
+        return res.status(400).json({ success: false, error: 'Add the Google Meet link for an online interview.' });
+      }
+      if (!isValidMeetingUrl(link)) {
+        return res.status(400).json({ success: false, error: 'The meeting link must be a full https:// URL (e.g. https://meet.google.com/abc-defg-hij).' });
+      }
+    }
+
+    const application = await loadApplication(id);
     if (!application) {
       return res.status(404).json({ success: false, error: 'Application not found.' });
     }
+    if (!canWorkCandidate(req, application)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Only HR leadership or the HR member assigned to this candidate can schedule the interview.',
+      });
+    }
 
+    const isReschedule = Boolean(application.interviewDetails?.scheduledAt);
+    const previous = application.interviewDetails?.toObject
+      ? application.interviewDetails.toObject()
+      : application.interviewDetails || {};
     application.status = 'interview_scheduled';
     application.interviewDetails = {
-      ...(application.interviewDetails || {}),
+      ...previous,
       scheduledAt: new Date(scheduledAt),
-      interviewers: Array.isArray(interviewers) ? interviewers : interviewers ? [interviewers] : [req.user.name],
-      mode: mode || 'Online',
-      meetingLink: meetingLink || '',
-      notes: notes || '',
+      durationMinutes: Math.min(Math.max(Number(durationMinutes) || 30, 10), 240),
+      interviewers: Array.isArray(interviewers) && interviewers.length ? interviewers : [req.user.name],
+      interviewerId: previous.interviewerId || req.user.id || req.user._id,
+      interviewerName: previous.interviewerName || req.user.name,
+      mode: effectiveMode,
+      meetingLink: effectiveMode === 'Online' ? link : '',
+      notes: String(notes || '').trim(),
     };
+    if (!application.assignedInterviewer) application.assignedInterviewer = req.user.id || req.user._id;
 
     if (!application.statusHistory) application.statusHistory = [];
     application.statusHistory.push({
@@ -787,15 +1021,21 @@ router.post('/applications/:id/interview', protect, requireHRRecruitmentManage, 
       changedBy: req.user.id || req.user._id,
       changedByName: req.user.name,
       changedAt: new Date(),
-      note: `Interview scheduled for ${new Date(scheduledAt).toLocaleString()}${notes ? ': ' + notes : ''}.`,
+      note: `Interview ${isReschedule ? 'rescheduled' : 'scheduled'} for ${formatInterviewTime(scheduledAt)} (${effectiveMode}).`,
     });
 
-    try {
-      if (application.save) await application.save();
-      else setMemoryApplication(application);
-    } catch {
-      setMemoryApplication(application);
+    let invite = null;
+    if (sendInvite === true) {
+      invite = await sendInterviewInvite(application, req.user.name);
+      application.statusHistory.push({
+        status: 'interview_scheduled',
+        changedBy: req.user.id || req.user._id,
+        changedByName: req.user.name,
+        changedAt: new Date(),
+        note: invite.success ? `Invitation emailed to ${application.email}.` : `Invitation email failed: ${invite.error}`,
+      });
     }
+    await saveApplication(application);
 
     await AuditLog.create({
       actorId: req.user.id || req.user._id,
@@ -805,16 +1045,78 @@ router.post('/applications/:id/interview', protect, requireHRRecruitmentManage, 
       module: 'HR_MANAGEMENT',
       targetId: id,
       targetModel: 'Application',
-      description: `${req.user.name} scheduled interview for candidate ${application.fullName} on ${new Date(scheduledAt).toLocaleDateString()}.`,
+      description: `${req.user.name} ${isReschedule ? 'rescheduled' : 'scheduled'} the interview for ${application.fullName} on ${formatInterviewTime(scheduledAt)}${invite ? (invite.success ? ' and emailed the invitation' : ' (invite email failed)') : ''}.`,
     }).catch(() => null);
 
+    // Keep HR leadership in the loop when an assigned member schedules
+    if (!hasCapability(req.user, CAPABILITIES.HR_RECRUITMENT_MANAGE) && application.assignedHR?.assignedById) {
+      await sendNotification({
+        userId: application.assignedHR.assignedById.toString(),
+        title: 'Interview scheduled',
+        message: `${req.user.name} scheduled ${application.fullName}'s interview for ${formatInterviewTime(scheduledAt)}.`,
+        type: 'info',
+        category: 'recruitment',
+        link: `/portal/hr?tab=recruitment&appId=${id}`,
+        dedupKey: `hr-interview:${id}:${new Date(scheduledAt).getTime()}`,
+      }).catch(() => null);
+    }
+
+    const baseMsg = `Interview ${isReschedule ? 'rescheduled' : 'scheduled'} for ${application.fullName}.`;
     return res.json({
       success: true,
-      message: `Interview scheduled successfully for ${application.fullName}.`,
+      message: invite ? (invite.success ? `${baseMsg} Invitation emailed to ${application.email}.` : baseMsg) : baseMsg,
+      emailSent: invite ? invite.success : false,
+      emailError: invite && !invite.success ? invite.error : null,
       application,
     });
   } catch (err) {
     return res.status(500).json({ success: false, error: 'Failed to schedule interview.' });
+  }
+});
+
+/**
+ * @route   POST /api/hr/applications/:id/send-invite
+ * @desc    (Re)send the interview invitation email to the candidate
+ * @access  Protected (HR leadership, Super Admin, or the assigned HR member)
+ */
+router.post('/applications/:id/send-invite', protect, authorize('super_admin', 'hr'), async (req, res) => {
+  try {
+    const application = await loadApplication(req.params.id);
+    if (!application) {
+      return res.status(404).json({ success: false, error: 'Application not found.' });
+    }
+    if (!canWorkCandidate(req, application)) {
+      return res.status(403).json({ success: false, error: 'You are not assigned to this candidate.' });
+    }
+    if (!application.interviewDetails?.scheduledAt) {
+      return res.status(400).json({ success: false, error: 'Schedule the interview before sending an invitation.' });
+    }
+    const invite = await sendInterviewInvite(application, req.user.name);
+    if (!application.statusHistory) application.statusHistory = [];
+    application.statusHistory.push({
+      status: application.status,
+      changedBy: req.user.id || req.user._id,
+      changedByName: req.user.name,
+      changedAt: new Date(),
+      note: invite.success ? `Invitation emailed to ${application.email}.` : `Invitation email failed: ${invite.error}`,
+    });
+    await saveApplication(application);
+    if (!invite.success) {
+      return res.status(502).json({ success: false, error: invite.error, application });
+    }
+    await AuditLog.create({
+      actorId: req.user.id || req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: 'RECRUITMENT_INVITE_SENT',
+      module: 'HR_MANAGEMENT',
+      targetId: req.params.id,
+      targetModel: 'Application',
+      description: `${req.user.name} emailed the interview invitation to ${application.fullName} (${application.email}).`,
+    }).catch(() => null);
+    return res.json({ success: true, message: `Invitation emailed to ${application.email}.`, application });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Failed to send invitation.' });
   }
 });
 

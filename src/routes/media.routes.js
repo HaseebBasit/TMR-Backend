@@ -6,7 +6,8 @@ const { MediaAsset, AuditLog } = require('../models');
 const {
   protect,
   authorize,
-  requireMediaHead,
+  requireMediaPublisher,
+  isMediaPublisher,
   normalizeDesignation,
 } = require('../middleware/auth');
 const {
@@ -17,6 +18,7 @@ const {
 const r2Storage = require('../services/r2Storage.service');
 const googleDriveOAuth = require('../services/googleDriveOAuth.service');
 const googleDriveStorage = require('../services/googleDriveStorage.service');
+const mediaAccess = require('../services/mediaAccess.service');
 
 /**
  * Helper to check if a user is authorized to upload / manage media.
@@ -37,11 +39,7 @@ function isUserMediaAuthorized(user) {
  */
 function isUserMediaHeadOrAdmin(user) {
   if (!user) return false;
-  return (
-    user.role === 'super_admin' ||
-    user.role === 'developer' ||
-    (user.role === 'dept_media' && normalizeDesignation(user.designation) === 'head')
-  );
+  return user.role === 'super_admin' || user.role === 'developer' || isMediaPublisher(user);
 }
 
 /**
@@ -54,6 +52,115 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+/**
+ * Formats a MediaAsset document safely for authorized portal callers (never exposes tokens/secrets).
+ */
+function formatPortalMediaDoc(doc) {
+  const docId = (doc._id || doc.id).toString();
+  return {
+    ...doc,
+    id: docId,
+    department: doc.department || 'Media',
+    sharedWithDepartments: Array.isArray(doc.sharedWithDepartments) ? doc.sharedWithDepartments : [],
+    sharingHistory: Array.isArray(doc.sharingHistory) ? doc.sharingHistory : [],
+    publishedToWebsite: Boolean(doc.publishedToWebsite),
+    altText: doc.altText || '',
+    galleryCategory: doc.galleryCategory || 'others',
+  };
+}
+
+/**
+ * Shared handler for granting or revoking department access on a MediaAsset.
+ */
+async function handleMediaShareChange({ req, res, mediaId, targetDepartmentInput, action = 'share', note = '' }) {
+  if (!mongoose.Types.ObjectId.isValid(mediaId)) {
+    return res.status(404).json({ success: false, error: 'Media asset not found.' });
+  }
+
+  const media = await MediaAsset.findById(mediaId);
+  if (!media || media.archived) {
+    return res.status(404).json({ success: false, error: 'Media asset not found.' });
+  }
+
+  if (!mediaAccess.canShareMediaAsset(req.user, media)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Forbidden: Only authorized asset owners, Department Heads, or Super Admin can manage department sharing.',
+    });
+  }
+
+  const normalizedAction = String(action || 'share').toLowerCase().trim();
+  if (!['share', 'revoke'].includes(normalizedAction)) {
+    return res.status(400).json({ success: false, error: "Action must be 'share' or 'revoke'." });
+  }
+
+  const resolvedDept = await mediaAccess.resolveValidDepartment(targetDepartmentInput);
+  if (!resolvedDept) {
+    return res.status(400).json({
+      success: false,
+      error: 'Invalid or unknown target department.',
+      code: 'INVALID_TARGET_DEPARTMENT',
+    });
+  }
+
+  const owningDept = media.department || 'Media';
+  if (resolvedDept.name.toLowerCase() === owningDept.toLowerCase()) {
+    return res.status(400).json({
+      success: false,
+      error: `Media asset already belongs to the ${owningDept} department.`,
+    });
+  }
+
+  const currentShared = Array.isArray(media.sharedWithDepartments) ? [...media.sharedWithDepartments] : [];
+  const existsIdx = currentShared.findIndex((d) => d.toLowerCase() === resolvedDept.name.toLowerCase());
+
+  let changed = false;
+  if (normalizedAction === 'share' && existsIdx === -1) {
+    currentShared.push(resolvedDept.name);
+    changed = true;
+  } else if (normalizedAction === 'revoke' && existsIdx !== -1) {
+    currentShared.splice(existsIdx, 1);
+    changed = true;
+  }
+
+  if (changed) {
+    media.sharedWithDepartments = currentShared;
+    if (!Array.isArray(media.sharingHistory)) media.sharingHistory = [];
+    media.sharingHistory.push({
+      department: resolvedDept.name,
+      action: normalizedAction === 'share' ? 'shared' : 'revoked',
+      by: req.user.id || req.user._id,
+      byName: req.user.name || 'Portal User',
+      note: typeof note === 'string' ? note.trim().slice(0, 240) : '',
+      timestamp: new Date(),
+    });
+    await media.save();
+
+    await AuditLog.create({
+      actorId: req.user.id || req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: normalizedAction === 'share' ? 'MEDIA_ASSET_SHARED' : 'MEDIA_ASSET_SHARE_REVOKED',
+      module: 'MEDIA_GALLERY',
+      targetId: media._id.toString(),
+      targetModel: 'MediaAsset',
+      description: `${req.user.name} ${normalizedAction === 'share' ? 'shared' : 'revoked access to'} '${media.title}' for ${resolvedDept.name} department.`,
+    }).catch(() => null);
+  }
+
+  const savedObj = typeof media.toObject === 'function' ? media.toObject() : media;
+  return res.json({
+    success: true,
+    action: normalizedAction,
+    department: resolvedDept.name,
+    message:
+      normalizedAction === 'share'
+        ? `Access granted to ${resolvedDept.name} department.`
+        : `Access revoked from ${resolvedDept.name} department.`,
+    media: formatPortalMediaDoc(savedObj),
+  });
 }
 
 /**
@@ -450,27 +557,51 @@ router.get('/storage-status', protect, async (req, res) => {
 });
 
 /**
- * @route   GET /api/media
- * @desc    Fetch internal portal gallery assets with search and filters from MongoDB Atlas
+ * @route   GET /api/media/departments
+ * @desc    List valid active departments available for Media Bank sharing
  * @access  Protected (All authenticated portal users)
+ */
+router.get('/departments', protect, async (req, res) => {
+  try {
+    const departments = await mediaAccess.listShareableDepartments();
+    return res.json({ success: true, departments });
+  } catch {
+    return res.status(500).json({ success: false, error: 'Failed to list shareable departments.' });
+  }
+});
+
+/**
+ * @route   GET /api/media
+ * @desc    Fetch department-scoped portal gallery assets from MongoDB Atlas
+ * @access  Protected (All authenticated portal users; strictly filtered by ownership/sharing)
  */
 router.get('/', protect, async (req, res) => {
   try {
-    const { status, fileType, category, search, page = 1, limit = 50 } = req.query;
-    const query = { archived: { $ne: true } };
+    const { status, fileType, category, search, sharedWithMe, department, page = 1, limit = 50 } = req.query;
+    const baseQuery = { archived: { $ne: true } };
 
     if (status && status !== 'all') {
-      query.publicationStatus = status;
+      baseQuery.publicationStatus = status;
     }
     if (fileType && fileType !== 'all') {
-      query.fileType = fileType;
+      baseQuery.fileType = fileType;
     }
     if (category && category !== 'all') {
-      query.tags = category;
+      baseQuery.tags = category;
+    }
+    if (department && typeof department === 'string' && department.trim() && department !== 'all') {
+      const escapedDept = department.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      baseQuery.department = new RegExp(`^${escapedDept}$`, 'i');
+    }
+    if (sharedWithMe === 'true') {
+      const userDepts = mediaAccess.resolveUserDepartments(req.user).map(
+        (d) => new RegExp(`^${d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')
+      );
+      baseQuery.sharedWithDepartments = { $in: userDepts };
     }
     if (search && typeof search === 'string' && search.trim()) {
       const searchRegex = new RegExp(search.trim(), 'i');
-      query.$or = [
+      baseQuery.$or = [
         { title: searchRegex },
         { description: searchRegex },
         { caption: searchRegex },
@@ -478,6 +609,8 @@ router.get('/', protect, async (req, res) => {
         { originalName: searchRegex },
       ];
     }
+
+    const query = mediaAccess.buildScopedMediaQuery(req.user, baseQuery);
 
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 50));
@@ -519,11 +652,10 @@ router.get('/', protect, async (req, res) => {
           }
         }
 
-        return {
+        return formatPortalMediaDoc({
           ...doc,
-          id: docId,
           url: displayUrl,
-        };
+        });
       })
     );
 
@@ -660,13 +792,26 @@ router.post('/complete-upload', protect, async (req, res) => {
       title,
       description,
       caption,
+      altText,
+      galleryCategory,
+      department: requestedDepartment,
       fileType,
       originalName,
       mimeType,
       size,
       tags,
       publicationStatus,
+      publishToWebsite,
     } = req.body;
+
+    // Media Head / Director may publish an image straight to the public website Gallery on upload
+    const wantsWebsite = publishToWebsite === true || publishToWebsite === 'true';
+    if (wantsWebsite && !isMediaPublisher(req.user)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Only the Media Head or Media Director can publish directly to the website Gallery.',
+      });
+    }
 
     if (!storageKey || typeof storageKey !== 'string') {
       return res.status(400).json({ success: false, error: 'Storage key is required to complete upload.' });
@@ -687,7 +832,8 @@ router.post('/complete-upload', protect, async (req, res) => {
     }
 
     const isHead = isUserMediaHeadOrAdmin(req.user);
-    const initialStatus = publicationStatus === 'published' && isHead ? 'published' : 'pending_review';
+    const initialStatus =
+      (publicationStatus === 'published' || wantsWebsite) && isHead ? 'published' : 'pending_review';
 
     if (isGoogleDriveKey) {
       const verified = await googleDriveStorage.resolveAndVerifyUpload({
@@ -695,6 +841,20 @@ router.post('/complete-upload', protect, async (req, res) => {
         userId: req.user.id || req.user._id,
       });
 
+      const duplicateExisting = await MediaAsset.findOne({
+        driveFileId: verified.driveFileId,
+        archived: { $ne: true },
+      });
+      if (duplicateExisting) {
+        return res.status(409).json({
+          success: false,
+          error: 'This Google Drive file has already been registered in the Media Bank.',
+          code: 'DUPLICATE_MEDIA_ASSET',
+          mediaId: duplicateExisting._id.toString(),
+        });
+      }
+
+      const ownerDepartment = mediaAccess.resolveUploaderDepartment(req.user, requestedDepartment);
       const assetId = new mongoose.Types.ObjectId();
       const privateViewUrl = `/api/media/${assetId.toString()}/view`;
       const detectedCategory = detectFileCategory(
@@ -702,13 +862,26 @@ router.post('/complete-upload', protect, async (req, res) => {
         verified.mimeType || mimeType
       );
       const effectiveFileType = fileType || detectedCategory || 'image';
+      const normalizedTags = Array.isArray(tags) ? tags : tags ? [tags] : ['Gallery'];
+      if (wantsWebsite && effectiveFileType !== 'image') {
+        await googleDriveStorage.deleteFile({ fileId: verified.driveFileId }).catch(() => null);
+        return res.status(400).json({
+          success: false,
+          error: 'Only images can be published to the public website Gallery.',
+        });
+      }
+      const goLive = wantsWebsite && initialStatus === 'published';
 
       const assetData = {
         _id: assetId,
         title: title.trim(),
         description: description?.trim() || '',
         caption: caption?.trim() || '',
-        department: 'Media',
+        altText: typeof altText === 'string' && altText.trim() ? altText.trim() : title.trim(),
+        galleryCategory: mediaAccess.normalizeGalleryCategory(galleryCategory || normalizedTags[0]),
+        department: ownerDepartment,
+        sharedWithDepartments: [],
+        sharingHistory: [],
         fileType: effectiveFileType,
         originalName: originalName?.trim() || verified.originalName || 'media_file',
         mimeType: verified.mimeType || mimeType || 'application/octet-stream',
@@ -720,11 +893,14 @@ router.post('/complete-upload', protect, async (req, res) => {
         uploadStatus: 'completed',
         url: privateViewUrl,
         thumbnailUrl: effectiveFileType === 'image' ? privateViewUrl : '',
-        tags: Array.isArray(tags) ? tags : tags ? [tags] : ['Gallery'],
-        visibility: 'internal',
+        tags: normalizedTags,
+        visibility: goLive ? 'public' : 'internal',
         publicationStatus: initialStatus,
         approvalStatus: initialStatus === 'published' ? 'approved' : 'pending',
-        publishedToWebsite: false,
+        publishedToWebsite: goLive,
+        websitePublishedAt: goLive ? new Date() : null,
+        websitePublishedBy: goLive ? req.user.id || req.user._id : null,
+        websitePublishedByName: goLive ? req.user.name : null,
         archived: false,
         uploadedBy: req.user.id || req.user._id,
         uploadedByName: req.user.name,
@@ -757,13 +933,15 @@ router.post('/complete-upload', protect, async (req, res) => {
         module: 'MEDIA_GALLERY',
         targetId: savedAsset._id.toString(),
         targetModel: 'MediaAsset',
-        description: `${req.user.name} uploaded media asset '${title.trim()}' to Google Drive (${effectiveFileType}, Status: ${initialStatus}).`,
+        description: `${req.user.name} uploaded media asset '${title.trim()}' to Google Drive (${effectiveFileType}, Status: ${initialStatus}${goLive ? ', live on website Gallery' : ''}).`,
       }).catch(() => null);
 
       const savedObj = typeof savedAsset.toObject === 'function' ? savedAsset.toObject() : savedAsset;
       return res.status(201).json({
         success: true,
-        message: `Media asset '${title.trim()}' uploaded and persisted successfully (${initialStatus}).`,
+        message: goLive
+          ? `'${title.trim()}' uploaded and published to the website Gallery.`
+          : `Media asset '${title.trim()}' uploaded and persisted successfully (${initialStatus}).`,
         media: {
           ...savedObj,
           id: savedAsset._id.toString(),
@@ -798,6 +976,7 @@ router.post('/complete-upload', protect, async (req, res) => {
 
     const detectedCategory = detectFileCategory(originalName || storageKey, headResult.contentType || mimeType);
     const effectiveFileType = fileType || detectedCategory || 'image';
+    const r2GoLive = wantsWebsite && initialStatus === 'published' && effectiveFileType === 'image';
 
     const assetData = {
       title: title.trim(),
@@ -814,10 +993,15 @@ router.post('/complete-upload', protect, async (req, res) => {
       url: resolvedUrl,
       thumbnailUrl: resolvedUrl,
       tags: Array.isArray(tags) ? tags : tags ? [tags] : ['Gallery'],
-      visibility: 'internal',
+      altText: typeof altText === 'string' && altText.trim() ? altText.trim() : title.trim(),
+      galleryCategory: mediaAccess.normalizeGalleryCategory(galleryCategory || 'others'),
+      visibility: r2GoLive ? 'public' : 'internal',
       publicationStatus: initialStatus,
       approvalStatus: initialStatus === 'published' ? 'approved' : 'pending',
-      publishedToWebsite: false,
+      publishedToWebsite: r2GoLive,
+      websitePublishedAt: r2GoLive ? new Date() : null,
+      websitePublishedBy: r2GoLive ? req.user.id || req.user._id : null,
+      websitePublishedByName: r2GoLive ? req.user.name : null,
       archived: false,
       uploadedBy: req.user.id || req.user._id,
       uploadedByName: req.user.name,
@@ -968,15 +1152,25 @@ router.post('/', protect, async (req, res) => {
 /**
  * @route   GET /api/media/:id/view
  * @desc    Stream private Drive file or redirect to presigned R2 view URL (Inline Preview)
- * @access  Protected (All authenticated portal users)
+ * @access  Protected (Strictly scoped by department ownership and explicit shares)
  */
 router.get('/:id/view', protect, async (req, res) => {
   try {
     const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ success: false, error: 'Media asset not found.' });
+    }
     const media = await MediaAsset.findById(id);
 
     if (!media || media.archived) {
       return res.status(404).json({ success: false, error: 'Media asset not found.' });
+    }
+
+    if (!mediaAccess.canAccessMediaAsset(req.user, media)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: You do not have department authorization to view this media asset.',
+      });
     }
 
     return await deliverMediaAsset(media, 'inline', res);
@@ -988,15 +1182,25 @@ router.get('/:id/view', protect, async (req, res) => {
 /**
  * @route   GET /api/media/:id/download
  * @desc    Stream private Drive file or redirect to presigned R2 download URL (Forced File Download)
- * @access  Protected (All authenticated portal users)
+ * @access  Protected (Strictly scoped by department ownership and explicit shares)
  */
 router.get('/:id/download', protect, async (req, res) => {
   try {
     const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ success: false, error: 'Media asset not found.' });
+    }
     const media = await MediaAsset.findById(id);
 
     if (!media || media.archived) {
       return res.status(404).json({ success: false, error: 'Media asset not found.' });
+    }
+
+    if (!mediaAccess.canAccessMediaAsset(req.user, media)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: You do not have department authorization to download this media asset.',
+      });
     }
 
     return await deliverMediaAsset(media, 'attachment', res);
@@ -1006,13 +1210,96 @@ router.get('/:id/download', protect, async (req, res) => {
 });
 
 /**
- * @route   PATCH /api/media/:id/publish
- * @desc    Publish a media asset to the internal gallery
- * @access  Protected (Media Department Head, Super Admin, Developer)
+ * @route   POST /api/media/:id/share & PATCH /api/media/:id/share
+ * @desc    Share or revoke department-level access for a MediaAsset
+ * @access  Protected (Asset owner, owning Department Head, Media Head, Super Admin)
  */
-router.patch('/:id/publish', protect, requireMediaHead, async (req, res) => {
+router.post('/:id/share', protect, async (req, res) => {
+  try {
+    const targetDept = req.body?.department || req.body?.targetDepartment || req.body?.departmentId;
+    return await handleMediaShareChange({
+      req,
+      res,
+      mediaId: req.params.id,
+      targetDepartmentInput: targetDept,
+      action: req.body?.action || 'share',
+      note: req.body?.note || '',
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: `Failed to update media sharing: ${err.message}` });
+  }
+});
+
+router.patch('/:id/share', protect, async (req, res) => {
+  try {
+    const targetDept = req.body?.department || req.body?.targetDepartment || req.body?.departmentId;
+    return await handleMediaShareChange({
+      req,
+      res,
+      mediaId: req.params.id,
+      targetDepartmentInput: targetDept,
+      action: req.body?.action || 'share',
+      note: req.body?.note || '',
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: `Failed to update media sharing: ${err.message}` });
+  }
+});
+
+router.delete('/:id/share/:department', protect, async (req, res) => {
+  try {
+    return await handleMediaShareChange({
+      req,
+      res,
+      mediaId: req.params.id,
+      targetDepartmentInput: decodeURIComponent(req.params.department || ''),
+      action: 'revoke',
+      note: req.body?.note || '',
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: `Failed to revoke media sharing: ${err.message}` });
+  }
+});
+
+/**
+ * @route   GET /api/media/:id
+ * @desc    Fetch metadata for a single authorized MediaAsset
+ * @access  Protected (Strictly scoped by department ownership and explicit shares)
+ */
+router.get('/:id', protect, async (req, res) => {
   try {
     const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ success: false, error: 'Media asset not found.' });
+    }
+    const mediaDoc = await MediaAsset.findById(id);
+    const media = mediaDoc && typeof mediaDoc.toObject === 'function' ? mediaDoc.toObject() : mediaDoc;
+    if (!media || media.archived) {
+      return res.status(404).json({ success: false, error: 'Media asset not found.' });
+    }
+    if (!mediaAccess.canAccessMediaAsset(req.user, media)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: You do not have department authorization to view this media asset.',
+      });
+    }
+    return res.json({ success: true, media: formatPortalMediaDoc(media) });
+  } catch {
+    return res.status(500).json({ success: false, error: 'Failed to inspect media asset.' });
+  }
+});
+
+/**
+ * @route   PATCH /api/media/:id/publish
+ * @desc    Publish a media asset to the internal gallery (and optionally website when explicitly requested)
+ * @access  Protected (Media Department Head, Super Admin, Developer)
+ */
+router.patch('/:id/publish', protect, requireMediaPublisher, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ success: false, error: 'Media asset not found.' });
+    }
     const media = await MediaAsset.findById(id);
 
     if (!media || media.archived) {
@@ -1024,7 +1311,30 @@ router.patch('/:id/publish', protect, requireMediaHead, async (req, res) => {
     media.publishedByName = req.user.name;
     media.publishedAt = new Date();
     media.approvalStatus = 'approved';
-    media.publishedToWebsite = false;
+
+    if (req.body?.publishToWebsite === true) {
+      if (media.fileType !== 'image') {
+        return res.status(400).json({
+          success: false,
+          error: 'Only approved image assets can be published to the public website Gallery.',
+        });
+      }
+      media.publishedToWebsite = true;
+      media.visibility = 'public';
+      media.websitePublishedAt = new Date();
+      media.websitePublishedBy = req.user.id || req.user._id;
+      media.websitePublishedByName = req.user.name;
+      if (typeof req.body.altText === 'string' && req.body.altText.trim()) {
+        media.altText = req.body.altText.trim();
+      }
+      if (typeof req.body.category === 'string' && req.body.category.trim()) {
+        media.galleryCategory = mediaAccess.normalizeGalleryCategory(req.body.category);
+      }
+    } else {
+      media.publishedToWebsite = false;
+      media.visibility = 'internal';
+      media.websitePublishedAt = null;
+    }
 
     await media.save();
 
@@ -1032,20 +1342,19 @@ router.patch('/:id/publish', protect, requireMediaHead, async (req, res) => {
       actorId: req.user.id || req.user._id,
       actorName: req.user.name,
       actorRole: req.user.role,
-      action: 'MEDIA_GALLERY_PUBLISHED',
+      action: media.publishedToWebsite ? 'MEDIA_WEBSITE_PUBLISHED' : 'MEDIA_GALLERY_PUBLISHED',
       module: 'MEDIA_GALLERY',
       targetId: id,
       targetModel: 'MediaAsset',
-      description: `Media Head ${req.user.name} published asset '${media.title}' to the internal gallery.`,
+      description: `Media Head ${req.user.name} published asset '${media.title}'${media.publishedToWebsite ? ' to internal & public website gallery' : ' to the internal gallery'}.`,
     }).catch(() => null);
 
     return res.json({
       success: true,
-      message: `Media asset '${media.title}' published successfully to internal gallery.`,
-      media: {
-        ...media.toObject(),
-        id: media._id.toString(),
-      },
+      message: media.publishedToWebsite
+        ? `Media asset '${media.title}' approved and published to the public website Gallery.`
+        : `Media asset '${media.title}' published successfully to internal gallery.`,
+      media: formatPortalMediaDoc(media.toObject()),
     });
   } catch (err) {
     return res.status(500).json({ success: false, error: `Failed to publish media asset: ${err.message}` });
@@ -1053,13 +1362,104 @@ router.patch('/:id/publish', protect, requireMediaHead, async (req, res) => {
 });
 
 /**
- * @route   PATCH /api/media/:id/unpublish
- * @desc    Unpublish a media asset from the internal gallery
+ * @route   PATCH /api/media/:id/website-publish
+ * @desc    Explicitly approve & publish (or remove) an image asset on the public website Gallery
  * @access  Protected (Media Department Head, Super Admin, Developer)
  */
-router.patch('/:id/unpublish', protect, requireMediaHead, async (req, res) => {
+router.patch('/:id/website-publish', protect, requireMediaPublisher, async (req, res) => {
   try {
     const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ success: false, error: 'Media asset not found.' });
+    }
+    const media = await MediaAsset.findById(id);
+
+    if (!media || media.archived) {
+      return res.status(404).json({ success: false, error: 'Media asset not found.' });
+    }
+
+    const shouldPublish = req.body?.publish !== false;
+
+    if (shouldPublish) {
+      if (media.fileType !== 'image') {
+        return res.status(400).json({
+          success: false,
+          error: 'Only image assets can be published to the public website Gallery.',
+        });
+      }
+
+      if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+        media.title = req.body.title.trim();
+      }
+      if (typeof req.body?.description === 'string') {
+        media.description = req.body.description.trim();
+      }
+      if (typeof req.body?.caption === 'string') {
+        media.caption = req.body.caption.trim();
+      }
+      if (typeof req.body?.altText === 'string' && req.body.altText.trim()) {
+        media.altText = req.body.altText.trim();
+      } else if (!media.altText) {
+        media.altText = media.title;
+      }
+      if (typeof req.body?.category === 'string' && req.body.category.trim()) {
+        media.galleryCategory = mediaAccess.normalizeGalleryCategory(req.body.category);
+      }
+
+      media.publicationStatus = 'published';
+      media.approvalStatus = 'approved';
+      media.publishedToWebsite = true;
+      media.visibility = 'public';
+      if (!media.publishedAt) {
+        media.publishedBy = req.user.id || req.user._id;
+        media.publishedByName = req.user.name;
+        media.publishedAt = new Date();
+      }
+      media.websitePublishedAt = new Date();
+      media.websitePublishedBy = req.user.id || req.user._id;
+      media.websitePublishedByName = req.user.name;
+    } else {
+      media.publishedToWebsite = false;
+      media.visibility = 'internal';
+      media.websitePublishedAt = null;
+    }
+
+    await media.save();
+
+    await AuditLog.create({
+      actorId: req.user.id || req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: shouldPublish ? 'MEDIA_WEBSITE_PUBLISHED' : 'MEDIA_WEBSITE_UNPUBLISHED',
+      module: 'MEDIA_GALLERY',
+      targetId: id,
+      targetModel: 'MediaAsset',
+      description: `${req.user.name} ${shouldPublish ? 'published' : 'removed'} asset '${media.title}' ${shouldPublish ? 'to' : 'from'} the public website Gallery.`,
+    }).catch(() => null);
+
+    return res.json({
+      success: true,
+      message: shouldPublish
+        ? `Media asset '${media.title}' is now live on the public website Gallery.`
+        : `Media asset '${media.title}' was removed from the public website Gallery.`,
+      media: formatPortalMediaDoc(media.toObject()),
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: `Failed to update website gallery status: ${err.message}` });
+  }
+});
+
+/**
+ * @route   PATCH /api/media/:id/unpublish
+ * @desc    Unpublish a media asset from both internal and public website gallery immediately
+ * @access  Protected (Media Department Head, Super Admin, Developer)
+ */
+router.patch('/:id/unpublish', protect, requireMediaPublisher, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ success: false, error: 'Media asset not found.' });
+    }
     const media = await MediaAsset.findById(id);
 
     if (!media || media.archived) {
@@ -1067,7 +1467,11 @@ router.patch('/:id/unpublish', protect, requireMediaHead, async (req, res) => {
     }
 
     media.publicationStatus = 'draft';
+    media.approvalStatus = 'pending';
     media.publishedAt = null;
+    media.publishedToWebsite = false;
+    media.visibility = 'internal';
+    media.websitePublishedAt = null;
 
     await media.save();
 
@@ -1079,16 +1483,13 @@ router.patch('/:id/unpublish', protect, requireMediaHead, async (req, res) => {
       module: 'MEDIA_GALLERY',
       targetId: id,
       targetModel: 'MediaAsset',
-      description: `Media Head ${req.user.name} unpublished asset '${media.title}'.`,
+      description: `Media Head ${req.user.name} unpublished asset '${media.title}' and revoked public website visibility.`,
     }).catch(() => null);
 
     return res.json({
       success: true,
-      message: `Media asset '${media.title}' unpublished and set to draft.`,
-      media: {
-        ...media.toObject(),
-        id: media._id.toString(),
-      },
+      message: `Media asset '${media.title}' unpublished and removed from public website Gallery.`,
+      media: formatPortalMediaDoc(media.toObject()),
     });
   } catch (err) {
     return res.status(500).json({ success: false, error: `Failed to unpublish media asset: ${err.message}` });
@@ -1206,6 +1607,9 @@ router.delete('/:id', protect, async (req, res) => {
     } else {
       media.archived = true;
       media.publicationStatus = 'archived';
+      media.publishedToWebsite = false;
+      media.visibility = 'internal';
+      media.websitePublishedAt = null;
       media.archivedAt = new Date();
       media.archivedBy = req.user.id || req.user._id;
       await media.save();

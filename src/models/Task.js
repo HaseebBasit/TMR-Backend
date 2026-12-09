@@ -218,6 +218,42 @@ const TaskSchema = new mongoose.Schema(
       status: { type: String },
       referredAt: { type: Date },
     },
+    // Media Production Handoff: a submitted deliverable (e.g. Content Creation script/recording)
+    // is forwarded to the Media team, who can produce it, return it to the member for a fix or
+    // re-record (heads informed), or escalate it to the owning department's head.
+    requiresMedia: { type: Boolean, default: false, index: true },
+    mediaHandoff: {
+      status: {
+        type: String,
+        enum: ['pending', 'in_production', 'returned_to_member', 'escalated_to_head', 'completed', null],
+        default: null,
+        index: true,
+      },
+      round: { type: Number, default: 0 },
+      forwardedBy: {
+        id: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        name: { type: String, trim: true },
+        role: { type: String, trim: true },
+      },
+      forwardedAt: { type: Date },
+      forwardNote: { type: String, trim: true },
+      mediaAssignee: {
+        id: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        name: { type: String, trim: true },
+      },
+      lastNote: { type: String, trim: true },
+      deliverableUrl: { type: String, trim: true },
+      updatedAt: { type: Date },
+      history: [
+        {
+          action: { type: String, required: true },
+          byId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+          byName: { type: String, trim: true },
+          note: { type: String, trim: true },
+          at: { type: Date, default: Date.now },
+        },
+      ],
+    },
     // Final Departmental Approval Details (Strictly original department Head or Director ONLY)
     finalApprovalDetails: {
       approvedBy: {

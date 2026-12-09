@@ -750,6 +750,37 @@ const requireMediaHead = (req, res, next) => {
 };
 
 /**
+ * Media gallery publishing authority: the Media Department Head and the Media
+ * Director (incl. Director Graphics). Other Media staff, other departments,
+ * HR, Finance and Super Admin are denied, matching MEDIA_GALLERY_PUBLISH.
+ */
+const MEDIA_PUBLISHER_DESIGNATIONS = Object.freeze([
+  OPERATIONAL_DESIGNATIONS.HEAD,
+  OPERATIONAL_DESIGNATIONS.DIRECTOR,
+  OPERATIONAL_DESIGNATIONS.DIRECTOR_GRAPHICS,
+]);
+
+function isMediaPublisher(user) {
+  if (!user) return false;
+  const role = user.activeRole || user.role;
+  const designation = normalizeDesignation(user.activeDesignation || user.designation);
+  return role === TECHNICAL_ROLES.DEPT_MEDIA && MEDIA_PUBLISHER_DESIGNATIONS.includes(designation);
+}
+
+const requireMediaPublisher = (req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json({ success: false, error: 'Unauthorized.' });
+  }
+  if (!isMediaPublisher(req.user)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Publishing Authority: Only the Media Head or Media Director can publish to the gallery or website.',
+    });
+  }
+  next();
+};
+
+/**
  * Require HR Recruitment Management authority.
  * Permits Super Admin, HR Head, HR Director, and HR Coordination In-charge.
  * Blocks HR Member/Assistant with HTTP 403 Forbidden.
@@ -911,6 +942,8 @@ module.exports = {
   requireTester,
   requireModerator,
   requireMediaHead,
+  requireMediaPublisher,
+  isMediaPublisher,
   requireHRRecruitmentManage,
   requireHRExport,
   requireHRCoordinationIncharge,
