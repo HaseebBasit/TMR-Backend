@@ -138,6 +138,7 @@ app.use('/api/finance', require('./routes/finance.routes').router);
 app.use('/api', require('./routes/finance.routes').router);
 app.use('/api/developer', require('./routes/developer.routes'));
 app.use('/api/emergency', require('./routes/emergency.routes'));
+app.use('/api/letters', require('./routes/letters.routes'));
 app.use('/api', require('./routes/portal.routes'));
 
 const PORT = process.env.PORT || 5000;
