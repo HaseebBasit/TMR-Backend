@@ -32,6 +32,44 @@ async function sendEmail({ to, subject, text, html, attachments }) {
     return { success: true, mode: 'disabled_sink', messageId: `mock-sink-${Date.now()}` };
   }
 
+  // Google Apps Script web app: sends from the organisation's own Gmail over HTTPS.
+  if (process.env.EMAIL_WEBHOOK_URL) {
+    if (!process.env.EMAIL_WEBHOOK_SECRET) return { success: false, error: 'Set EMAIL_WEBHOOK_SECRET (same value as in the Apps Script).' };
+    try {
+      const res = await fetch(process.env.EMAIL_WEBHOOK_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          secret: process.env.EMAIL_WEBHOOK_SECRET,
+          to,
+          subject,
+          html: html || '',
+          text: text || '',
+          fromName: process.env.EMAIL_FROM_NAME || "Ta'meer-e-Rekhta",
+          attachments: Array.isArray(attachments)
+            ? attachments.filter((x) => x.content).map((x) => ({
+                name: x.filename,
+                mimeType: x.contentType || 'application/octet-stream',
+                data: Buffer.from(x.content).toString('base64'),
+              }))
+            : [],
+        }),
+        redirect: 'follow',
+        signal: AbortSignal.timeout(25000),
+      });
+      const raw = await res.text();
+      let data = {};
+      try { data = JSON.parse(raw); } catch {}
+      if (!res.ok || !data.ok) {
+        return { success: false, error: `Email script rejected the message: ${data.error || (raw.includes('<html') ? 'the script URL is wrong or not deployed for "Anyone"' : res.status)}` };
+      }
+      console.log(`[Email Service] Dispatched email via Apps Script to ${to}`);
+      return { success: true, messageId: `apps-script-${Date.now()}` };
+    } catch (error) {
+      return { success: false, error: `Email script unreachable: ${error.message}` };
+    }
+  }
+
   // HTTPS email API (Brevo). Use this where the host blocks SMTP ports (e.g. Render).
   if (process.env.BREVO_API_KEY) {
     const senderEmail = process.env.EMAIL_FROM_ADDRESS || process.env.SMTP_USER;
