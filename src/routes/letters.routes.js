@@ -1,6 +1,6 @@
 /**
  * Private letters: a department leader writes to one member of their own team.
- * Only the sender and that member can read a letter — nobody else, not even other leaders.
+ * Only the sender, that member and the Super Admin (oversight, audited) can read a letter.
  */
 const express = require('express');
 const { User, AuditLog } = require('../models');
@@ -186,13 +186,47 @@ router.get('/sent', protect, async (req, res) => {
   }
 });
 
-/** GET /api/letters/:id — only the sender or the recipient. */
+/** GET /api/letters/all — Super Admin oversight: every department's letters (optional ?department=). */
+router.get('/all', protect, async (req, res) => {
+  try {
+    if (req.user.role !== 'super_admin') return res.status(403).json({ success: false, error: 'Only the Super Admin can view all letters.' });
+    const filter = {};
+    if (req.query.department) filter.department = String(req.query.department);
+    const [letters, byDept] = await Promise.all([
+      Letter.find(filter).select('-body').sort({ createdAt: -1 }).limit(500).lean(),
+      Letter.aggregate([{ $group: { _id: '$department', count: { $sum: 1 } } }]),
+    ]);
+    return res.json({
+      success: true,
+      letters,
+      departments: byDept.map((d) => ({ department: d._id, count: d.count })).sort((x, y) => String(x.department).localeCompare(String(y.department))),
+    });
+  } catch {
+    return res.status(500).json({ success: false, error: 'Could not load letters.' });
+  }
+});
+
+/** GET /api/letters/:id — the sender, the recipient, or the Super Admin. */
 router.get('/:id', protect, async (req, res) => {
   try {
     const letter = await Letter.findById(req.params.id).lean().catch(() => null);
     const me = uid(req.user);
-    if (!letter || (String(letter.toId) !== me && String(letter.fromId) !== me)) {
+    const isParty = letter && (String(letter.toId) === me || String(letter.fromId) === me);
+    const isAdmin = req.user.role === 'super_admin';
+    if (!letter || (!isParty && !isAdmin)) {
       return res.status(404).json({ success: false, error: 'Letter not found.' });
+    }
+    if (!isParty && isAdmin) {
+      await AuditLog.create({
+        actorId: me,
+        actorName: req.user.name,
+        actorRole: req.user.role,
+        action: 'PRIVATE_LETTER_VIEWED_BY_ADMIN',
+        module: 'LETTERS',
+        targetId: String(letter._id),
+        targetModel: 'Letter',
+        description: `Super Admin opened the letter from ${letter.fromName} to ${letter.toName} (${letter.department}).`,
+      }).catch(() => null);
     }
     return res.json({ success: true, letter });
   } catch {
