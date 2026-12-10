@@ -141,6 +141,21 @@ function normalizeDesignation(designation) {
   return DESIGNATION_ALIAS_MAP[trimmed] || DESIGNATION_ALIAS_MAP[trimmed.toLowerCase()] || null;
 }
 
+/**
+ * Role-aware designation: an HR account stored with the generic operational title
+ * (e.g. "coordination_incharge", "head", "director") holds the HR equivalent.
+ */
+const HR_GENERIC_TO_HR = Object.freeze({
+  coordination_incharge: 'hr_coordination_incharge',
+  head: 'hr_head',
+  director: 'hr_director',
+});
+function normalizeDesignationForRole(role, designation) {
+  const d = normalizeDesignation(designation);
+  if (role === 'hr' && d && HR_GENERIC_TO_HR[d]) return HR_GENERIC_TO_HR[d];
+  return d;
+}
+
 // ---------------------------------------------------------------------------
 // 3. Role-Designation Compatibility Rules
 // ---------------------------------------------------------------------------
@@ -333,7 +348,7 @@ function hasCapability(user, capability, context = {}) {
   if (!user || !user.role) return false;
 
   const role = user.role;
-  const designation = normalizeDesignation(user.designation);
+  const designation = normalizeDesignationForRole(role, user.designation);
 
   // Super Admin has global bypass for all administrative and operational capabilities
   if (role === TECHNICAL_ROLES.SUPER_ADMIN) {
@@ -643,6 +658,7 @@ const DEPT_ROLE_MAP = Object.freeze({
 });
 
 module.exports = {
+  normalizeDesignationForRole,
   TECHNICAL_ROLES,
   ALLOWED_ROLES,
   OPERATIONAL_DEPT_ROLES,

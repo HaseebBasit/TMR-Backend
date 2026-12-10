@@ -33,7 +33,14 @@ const {
   normalizeDesignation,
 } = require('../middleware/auth');
 const { validateAttachmentMetadata } = require('../services/storage.service');
-const { hasCapability, CAPABILITIES } = require('../constants/roles');
+const { hasCapability, CAPABILITIES, normalizeDesignationForRole } = require('../constants/roles');
+
+/** Super Admin, or HR leadership (Head, Director, Coordination In-charge): read-only org view. */
+const allowOrgReadOnly = (req, res, next) => {
+  if (req.user?.role === 'super_admin') return next();
+  if (req.user?.role === 'hr' && ['hr_head', 'hr_director', 'hr_coordination_incharge'].includes(normalizeDesignationForRole('hr', req.user.designation) || '')) return next();
+  return res.status(403).json({ success: false, error: 'Only the Super Admin and HR leadership can view other departments.' });
+};
 const {
   getMemoryApplicationsList,
   setMemoryApplication,
@@ -1196,7 +1203,7 @@ router.patch('/super-admin/leaves/:id/review', protect, authorize('super_admin')
  * @desc    Super Admin department management listing
  * @access  Protected (Super Admin Only)
  */
-router.get('/super-admin/departments', protect, authorize('super_admin'), async (req, res) => {
+router.get('/super-admin/departments', protect, allowOrgReadOnly, async (req, res) => {
   let users = [];
   try {
     users = await User.find().select('-password');
@@ -1242,7 +1249,7 @@ router.get('/super-admin/departments', protect, authorize('super_admin'), async 
  * @desc    Single department detail: profile, leadership, members, tasks and leaves
  * @access  Protected (Super Admin Only)
  */
-router.get('/super-admin/departments/:code', protect, authorize('super_admin'), async (req, res) => {
+router.get('/super-admin/departments/:code', protect, allowOrgReadOnly, async (req, res) => {
   try {
     const key = String(req.params.code || '').trim();
     let dept = null;

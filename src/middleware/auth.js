@@ -10,6 +10,7 @@ const {
   ALL_APPROVED_DESIGNATIONS,
   CAPABILITIES,
   normalizeDesignation,
+  normalizeDesignationForRole,
   validateRoleDesignation,
   hasCapability,
   isDepartmentMatch,
@@ -259,10 +260,10 @@ const protect = async (req, res, next) => {
         status: decoded.status || 'active',
         isPrivilegedHR: Boolean(decoded.isPrivilegedHR),
         tokenVersion: decoded.tokenVersion || 0,
-        designation: normalizeDesignation(decoded.designation) || null,
+        designation: normalizeDesignationForRole(decoded.role, decoded.designation) || null,
       };
     } else {
-      user.designation = normalizeDesignation(user.designation || decoded.designation) || null;
+      user.designation = normalizeDesignationForRole(user.role, user.designation || decoded.designation) || null;
     }
 
     // Emergency Access Identification (RFC 8693)
@@ -793,7 +794,7 @@ const requireHRRecruitmentManage = (req, res, next) => {
     return next();
   }
   if (req.user.role === TECHNICAL_ROLES.HR) {
-    const desig = normalizeDesignation(req.user.designation);
+    const desig = normalizeDesignationForRole(req.user.role, req.user.designation);
     if (
       [
         HR_DESIGNATIONS.HR_HEAD,
@@ -827,7 +828,7 @@ const requireHRExport = (req, res, next) => {
     return next();
   }
   if (req.user.role === TECHNICAL_ROLES.HR) {
-    const desig = normalizeDesignation(req.user.designation);
+    const desig = normalizeDesignationForRole(req.user.role, req.user.designation);
     if (
       [
         HR_DESIGNATIONS.HR_HEAD,
@@ -861,7 +862,7 @@ const requireHRCoordinationIncharge = (req, res, next) => {
     return next();
   }
   if (req.user.role === TECHNICAL_ROLES.HR) {
-    const desig = normalizeDesignation(req.user.designation);
+    const desig = normalizeDesignationForRole(req.user.role, req.user.designation);
     if (desig === HR_DESIGNATIONS.HR_COORDINATION_INCHARGE) {
       return next();
     }

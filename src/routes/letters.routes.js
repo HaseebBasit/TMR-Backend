@@ -6,7 +6,13 @@ const express = require('express');
 const { User, AuditLog } = require('../models');
 const Letter = require('../models/Letter');
 const { protect } = require('../middleware/auth');
-const { normalizeDesignation } = require('../constants/roles');
+const { normalizeDesignation, normalizeDesignationForRole } = require('../constants/roles');
+
+/** HR leadership writes letters to any member of the organisation. */
+function isOrgWideWriter(user) {
+  return user.role === 'super_admin' ||
+    (user.role === 'hr' && ['hr_head', 'hr_director', 'hr_coordination_incharge'].includes(normalizeDesignationForRole('hr', user.designation) || ''));
+}
 const { sendNotification } = require('../services/notification.service');
 
 const router = express.Router();
@@ -58,7 +64,7 @@ function ledDepartments(user) {
 }
 
 function canWrite(user) {
-  return user.role === 'super_admin' || ledDepartments(user).length > 0;
+  return isOrgWideWriter(user) || ledDepartments(user).length > 0;
 }
 
 async function loadSender(req) {
@@ -72,7 +78,7 @@ router.get('/recipients', protect, async (req, res) => {
   try {
     const me = await loadSender(req);
     if (!canWrite(me)) return res.status(403).json({ success: false, error: 'Only department leaders can write letters.' });
-    const depts = me.role === 'super_admin' ? null : ledDepartments(me);
+    const depts = isOrgWideWriter(me) ? null : ledDepartments(me);
     const filter = { status: 'active', _id: { $ne: me._id } };
     if (depts) filter.$or = [{ department: { $in: depts } }, { 'memberships.department': { $in: depts } }];
     const users = await User.find(filter).select('_id name email department designation role memberships').sort({ name: 1 }).lean();
@@ -115,7 +121,7 @@ router.post('/', protect, async (req, res) => {
     }
 
     let department = recipient.department || 'Organization';
-    if (me.role !== 'super_admin') {
+    if (!isOrgWideWriter(me)) {
       const mine = ledDepartments(me);
       const shared = mine.find(
         (d) => recipient.department === d || (recipient.memberships || []).some((m) => m.department === d)
