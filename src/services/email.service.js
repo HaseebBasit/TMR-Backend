@@ -19,6 +19,10 @@ function getTransporter() {
     port,
     secure: port === 465,
     auth: { user, pass },
+    // Fail fast instead of hanging the request (nodemailer defaults are minutes long).
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 20000,
   });
 }
 
@@ -26,6 +30,35 @@ async function sendEmail({ to, subject, text, html, attachments }) {
   if (process.env.EMAIL_DISABLED === 'true') {
     console.log(`[Email Service Sink] Email disabled via EMAIL_DISABLED=true. Suppressed outbound email for: ${to} (Subject: "${subject}")`);
     return { success: true, mode: 'disabled_sink', messageId: `mock-sink-${Date.now()}` };
+  }
+
+  // HTTPS email API (Brevo). Use this where the host blocks SMTP ports (e.g. Render).
+  if (process.env.BREVO_API_KEY) {
+    const senderEmail = process.env.EMAIL_FROM_ADDRESS || process.env.SMTP_USER;
+    if (!senderEmail) return { success: false, error: 'Set EMAIL_FROM_ADDRESS to a sender verified in Brevo.' };
+    try {
+      const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: { 'api-key': process.env.BREVO_API_KEY, 'Content-Type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({
+          sender: { name: process.env.EMAIL_FROM_NAME || "Ta'meer-e-Rekhta", email: senderEmail },
+          to: String(to).split(',').map((e) => ({ email: e.trim() })).filter((x) => x.email),
+          subject,
+          htmlContent: html || undefined,
+          textContent: text || undefined,
+          attachment: Array.isArray(attachments) && attachments.length
+            ? attachments.filter((x) => x.content).map((x) => ({ name: x.filename, content: Buffer.from(x.content).toString('base64') }))
+            : undefined,
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { success: false, error: `Email API rejected the message: ${data.message || res.status}` };
+      console.log(`[Email Service] Dispatched email via Brevo to ${to} (MessageId: ${data.messageId})`);
+      return { success: true, messageId: data.messageId };
+    } catch (error) {
+      return { success: false, error: `Email API unreachable: ${error.message}` };
+    }
   }
 
   const transporter = getTransporter();
@@ -49,7 +82,13 @@ async function sendEmail({ to, subject, text, html, attachments }) {
     return { success: true, messageId: info.messageId };
   } catch (error) {
     console.error(`[Email Service Error] Failed to send email to ${to}:`, error.message);
-    return { success: false, error: error.message };
+    const timedOut = /timeout|ETIMEDOUT|ECONNREFUSED|ENETUNREACH|ECONNRESET/i.test(`${error.code || ''} ${error.message}`);
+    return {
+      success: false,
+      error: timedOut
+        ? `Could not reach the mail server (${error.code || error.message}). The hosting server may be blocking SMTP.`
+        : error.message,
+    };
   }
 }
 
