@@ -10,8 +10,14 @@ const { Department } = require('../models');
 const {
   DEPT_ROLE_MAP,
   normalizeDesignation,
+  normalizeDesignationForRole,
   isDepartmentMatch,
 } = require('../constants/roles');
+
+/** The HR Coordination In-charge has org-wide Media Bank access and can share to any department. */
+function isCoordinationIncharge(user) {
+  return Boolean(user) && user.role === 'hr' && normalizeDesignationForRole('hr', user.designation) === 'hr_coordination_incharge';
+}
 
 const CANONICAL_DEPARTMENTS = Object.freeze([
   { name: 'Media', code: 'MED' },
@@ -182,6 +188,7 @@ function isMediaHeadOrAdmin(user) {
 function canShareMediaAsset(user, media) {
   if (!user || !media || media.archived) return false;
   if (user.role === 'super_admin' || user.role === 'developer') return true;
+  if (isCoordinationIncharge(user)) return true;
   if (isMediaHeadOrAdmin(user)) return true;
 
   const ownerDept = media.department || 'Media';
@@ -207,6 +214,7 @@ function canShareMediaAsset(user, media) {
 function canAccessMediaAsset(user, media) {
   if (!user || !media || media.archived) return false;
   if (user.role === 'super_admin' || user.role === 'developer') return true;
+  if (isCoordinationIncharge(user)) return true;
 
   const userId = (user.id || user._id)?.toString();
   const uploaderId = media.uploadedBy?.toString();
@@ -242,7 +250,7 @@ function canAccessMediaAsset(user, media) {
  * Builds a MongoDB query filter scoping GET /api/media strictly to authorized assets.
  */
 function buildScopedMediaQuery(user, baseQuery = {}) {
-  if (!user || user.role === 'super_admin' || user.role === 'developer') {
+  if (!user || user.role === 'super_admin' || user.role === 'developer' || isCoordinationIncharge(user)) {
     return baseQuery;
   }
 
@@ -294,6 +302,7 @@ module.exports = {
   resolveValidDepartment,
   listShareableDepartments,
   isMediaHeadOrAdmin,
+  isCoordinationIncharge,
   canShareMediaAsset,
   canAccessMediaAsset,
   buildScopedMediaQuery,

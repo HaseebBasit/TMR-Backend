@@ -999,7 +999,14 @@ router.post('/super-admin/users/:id/reset-password', protect, authorize('super_a
  *          account cannot be deleted. Requires the account email as confirmation.
  * @access  Protected (Super Admin Only)
  */
-router.delete('/super-admin/users/:id', protect, authorize('super_admin'), async (req, res) => {
+/** Super Admin or the HR Coordination In-charge may permanently delete accounts. */
+const allowAccountDeletion = (req, res, next) => {
+  if (req.user?.role === 'super_admin') return next();
+  if (req.user?.role === 'hr' && normalizeDesignationForRole('hr', req.user.designation) === 'hr_coordination_incharge') return next();
+  return res.status(403).json({ success: false, error: 'Only the Super Admin and the HR Coordination In-charge can delete accounts.' });
+};
+
+const deleteUserHandler = async (req, res) => {
   try {
     const { id } = req.params;
     const confirmEmail = String(req.body?.confirmEmail || '').toLowerCase().trim();
@@ -1036,17 +1043,25 @@ router.delete('/super-admin/users/:id', protect, authorize('super_admin'), async
       actorName: req.user.name,
       actorRole: req.user.role,
       action: 'USER_DELETED_BY_ADMIN',
-      module: 'SUPER_ADMIN',
+      module: req.user.role === 'super_admin' ? 'SUPER_ADMIN' : 'HR',
       targetId: id,
       targetModel: 'User',
-      description: `Super Admin permanently deleted user ${user.name} (${user.email}, ${user.role}${user.department ? `, ${user.department}` : ''}).`,
+      description: `${req.user.role === 'super_admin' ? 'Super Admin' : `${req.user.name} (HR Coordination In-charge)`} permanently deleted user ${user.name} (${user.email}, ${user.role}${user.department ? `, ${user.department}` : ''}).`,
     }).catch(() => null);
 
     return res.json({ success: true, message: `${user.name}'s account was deleted.` });
   } catch (err) {
     return res.status(500).json({ success: false, error: 'Failed to delete user.' });
   }
-});
+};
+
+router.delete('/super-admin/users/:id', protect, authorize('super_admin'), deleteUserHandler);
+
+/**
+ * @route   DELETE /api/hr/users/:id
+ * @desc    Same as above, for the HR Coordination In-charge (accounts in any department).
+ */
+router.delete('/hr/users/:id', protect, allowAccountDeletion, deleteUserHandler);
 
 /**
  * @route   GET /api/super-admin/leaves

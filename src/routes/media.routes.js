@@ -27,6 +27,7 @@ function isUserMediaAuthorized(user) {
   if (!user) return false;
   if (user.role === 'super_admin' || user.role === 'developer') return true;
   if (user.role === 'dept_media') return true;
+  if (mediaAccess.isCoordinationIncharge(user)) return true;
   if (user.department === 'Media') return true;
   if (Array.isArray(user.memberships) && user.memberships.some((m) => m.department === 'Media')) {
     return true;
