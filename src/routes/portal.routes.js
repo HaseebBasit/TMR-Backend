@@ -927,7 +927,14 @@ router.patch('/super-admin/users/:id', protect, authorize('super_admin'), async 
  *          always returned so the Super Admin can share it manually). Signs the user out everywhere.
  * @access  Protected (Super Admin Only)
  */
-router.post('/super-admin/users/:id/reset-password', protect, authorize('super_admin'), async (req, res) => {
+/** Super Admin or the HR Coordination In-charge may delete accounts and issue password resets. */
+const allowCoordinationAdmin = (req, res, next) => {
+  if (req.user?.role === 'super_admin') return next();
+  if (req.user?.role === 'hr' && normalizeDesignationForRole('hr', req.user.designation) === 'hr_coordination_incharge') return next();
+  return res.status(403).json({ success: false, error: 'Only the Super Admin and the HR Coordination In-charge can delete accounts.' });
+};
+
+const resetPasswordHandler = async (req, res) => {
   try {
     const { id } = req.params;
     let user = null;
@@ -973,10 +980,10 @@ router.post('/super-admin/users/:id/reset-password', protect, authorize('super_a
       actorName: req.user.name,
       actorRole: req.user.role,
       action: 'ADMIN_PASSWORD_RESET_ISSUED',
-      module: 'SUPER_ADMIN',
+      module: req.user.role === 'super_admin' ? 'SUPER_ADMIN' : 'HR',
       targetId: id,
       targetModel: 'User',
-      description: `Super Admin issued a password reset link for ${user.name} (${user.email}).`,
+      description: `${req.user.role === 'super_admin' ? 'Super Admin' : `${req.user.name} (HR Coordination In-charge)`} issued a password reset link for ${user.name} (${user.email}).`,
     }).catch(() => null);
 
     return res.json({
@@ -991,7 +998,12 @@ router.post('/super-admin/users/:id/reset-password', protect, authorize('super_a
   } catch (err) {
     return res.status(500).json({ success: false, error: 'Failed to issue password reset.' });
   }
-});
+};
+
+router.post('/super-admin/users/:id/reset-password', protect, authorize('super_admin'), resetPasswordHandler);
+
+/** HR Coordination In-charge: issue a password reset link for any (non Super Admin) account. */
+router.post('/hr/users/:id/reset-password', protect, allowCoordinationAdmin, resetPasswordHandler);
 
 /**
  * @route   DELETE /api/super-admin/users/:id
@@ -999,13 +1011,6 @@ router.post('/super-admin/users/:id/reset-password', protect, authorize('super_a
  *          account cannot be deleted. Requires the account email as confirmation.
  * @access  Protected (Super Admin Only)
  */
-/** Super Admin or the HR Coordination In-charge may permanently delete accounts. */
-const allowAccountDeletion = (req, res, next) => {
-  if (req.user?.role === 'super_admin') return next();
-  if (req.user?.role === 'hr' && normalizeDesignationForRole('hr', req.user.designation) === 'hr_coordination_incharge') return next();
-  return res.status(403).json({ success: false, error: 'Only the Super Admin and the HR Coordination In-charge can delete accounts.' });
-};
-
 const deleteUserHandler = async (req, res) => {
   try {
     const { id } = req.params;
@@ -1061,7 +1066,7 @@ router.delete('/super-admin/users/:id', protect, authorize('super_admin'), delet
  * @route   DELETE /api/hr/users/:id
  * @desc    Same as above, for the HR Coordination In-charge (accounts in any department).
  */
-router.delete('/hr/users/:id', protect, allowAccountDeletion, deleteUserHandler);
+router.delete('/hr/users/:id', protect, allowCoordinationAdmin, deleteUserHandler);
 
 /**
  * @route   GET /api/super-admin/leaves

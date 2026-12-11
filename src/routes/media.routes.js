@@ -801,6 +801,7 @@ router.post('/complete-upload', protect, async (req, res) => {
       mimeType,
       size,
       tags,
+      shareWithDepartments,
       publicationStatus,
       publishToWebsite,
     } = req.body;
@@ -856,6 +857,14 @@ router.post('/complete-upload', protect, async (req, res) => {
       }
 
       const ownerDepartment = mediaAccess.resolveUploaderDepartment(req.user, requestedDepartment);
+      // Departments the uploader chose to send this asset to (validated; the owner department is skipped).
+      const initialShares = [];
+      for (const raw of Array.isArray(shareWithDepartments) ? shareWithDepartments.slice(0, 20) : []) {
+        const dept = await mediaAccess.resolveValidDepartment(String(raw || ''));
+        if (dept && dept.name.toLowerCase() !== String(ownerDepartment).toLowerCase() && !initialShares.includes(dept.name)) {
+          initialShares.push(dept.name);
+        }
+      }
       const assetId = new mongoose.Types.ObjectId();
       const privateViewUrl = `/api/media/${assetId.toString()}/view`;
       const detectedCategory = detectFileCategory(
@@ -881,8 +890,14 @@ router.post('/complete-upload', protect, async (req, res) => {
         altText: typeof altText === 'string' && altText.trim() ? altText.trim() : title.trim(),
         galleryCategory: mediaAccess.normalizeGalleryCategory(galleryCategory || normalizedTags[0]),
         department: ownerDepartment,
-        sharedWithDepartments: [],
-        sharingHistory: [],
+        sharedWithDepartments: initialShares,
+        sharingHistory: initialShares.map((d) => ({
+          department: d,
+          action: 'shared',
+          by: req.user.id || req.user._id,
+          byName: req.user.name || 'Portal User',
+          timestamp: new Date(),
+        })),
         fileType: effectiveFileType,
         originalName: originalName?.trim() || verified.originalName || 'media_file',
         mimeType: verified.mimeType || mimeType || 'application/octet-stream',
